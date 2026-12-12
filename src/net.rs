@@ -220,10 +220,11 @@ async fn handle(repo: &Repo, role: &str, req: Req, push_lock: &Mutex<()>) -> Res
                 }
             repo.verify_complete(&commits)?;
             if repo.head_branch()? == branch {
-                if !repo.is_clean()? {
-                    bail!("the receiving machine has uncommitted changes — refusing to overwrite");
+                if repo.merge_state()?.is_some() {
+                    bail!("the receiving machine is in the middle of a merge — finish it there first");
                 }
-                repo.checkout_commit(&old, &new)?;
+                // refuses if the push would overwrite or delete files edited on this machine
+                repo.checkout_commit(&old, &new).map_err(|e| anyhow!("receiving machine: {e}"))?;
             }
             repo.set_ref(&branch, &new)?;
             println!("received push: {branch} -> {}", &new[..12]);

@@ -42,7 +42,7 @@ Branch names are limited to `[A-Za-z0-9._-]`. Object IDs must be 64 lowercase he
 - Fast-forward only. The new commit must descend from the server's current branch head, verified on the server.
 - Every commit and file in the pushed history must be present and hash-verified before the branch moves.
 - Pushes are serialized, and `old` must match the current ref (compare-and-swap).
-- If the pushed branch is checked out, the server refuses when its working directory has uncommitted changes.
+- If the pushed branch is checked out, every file the push would write or delete must currently hold the last committed version (or already the new one). Otherwise the push is refused and the file is kept. This includes untracked and ignored files at incoming paths, and files sitting where an incoming directory must be created. Untracked files the push doesn't touch are left alone.
 
 ## Tests
 
@@ -52,7 +52,7 @@ Branch names are limited to `[A-Za-z0-9._-]`. Object IDs must be 64 lowercase he
 - writing or deleting through symlinked directories, and writing through a symlinked file
 - commits with malformed parent hashes or forbidden paths
 - terminal escape sanitization
-- tree round-trip determinism, the stat index catching same-size edits, `.gitignore`/`.pvcignore` semantics (nested files, `!` whitelists, ignored directories), and diff-based checkout (add/modify/delete, file ↔ directory)
+- tree round-trip determinism, the stat index catching same-size edits, `.gitignore`/`.pvcignore` semantics (nested files, `!` whitelists, ignored directories), diff-based checkout (add/modify/delete, file ↔ directory), and the checkout guard (edited, untracked and ignored files at incoming paths are never overwritten)
 - delta round-trip, tampered deltas, frames that aren't zstd or don't match their hash
 - **over the network, against a live server:** a 300 MB decompression bomb, a 300 MB batch bomb, a 2^40-file tree bomb (rejected in well under a second), unsorted/duplicate/empty/unknown-kind tree entries, forbidden names in trees (`..`, `.PVC`, `a/b`, ...), deltas against missing bases, wrong token with a 64 MB body (rejected immediately), 200 random/truncated requests plus an oversized length prefix (server survives), read-only key attempting writes, read-write key pushing paths like `../x` and `.PVC/tokens.json`, a non-fast-forward history rewrite, a stale `old` ref, and a commit referencing missing files
 

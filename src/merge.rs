@@ -103,6 +103,10 @@ pub fn merge_into_head(repo: &Repo, theirs: &str, label: &str) -> Result<Outcome
         repo.set_ref(&branch, theirs)?;
         return Ok(Outcome::FastForward(theirs.into()));
     }
+    // a three-way merge rewrites many files: require a clean working tree
+    if !repo.is_clean()? {
+        anyhow::bail!("both sides changed and you have uncommitted changes — commit them first, then pull again");
+    }
     let base = repo.merge_base(&ours, theirs)?;
     let bt = repo.tree_of(&base)?;
     let (merged, conflicts) = merge_trees(repo, &bt, &ot, &tt, label)?;

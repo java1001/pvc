@@ -8,35 +8,123 @@ Công cụ quản lý source code tự host, gọn nhẹ: một binary, một ke
 
 ## Cài đặt
 
-Cần Rust 1.91 trở lên.
+Cần Rust 1.91 trở lên và trình biên dịch C (zstd cần dùng).
 
 ```bash
-git clone https://github.com/java1001/pvc && cd pvc
-cargo install --path .
+# macOS: xcode-select --install     Ubuntu/Debian: sudo apt install -y build-essential
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh    # nếu chưa có Rust
+cargo install --git https://github.com/java1001/pvc
 ```
 
-## Dùng nhanh: laptop ↔ VPS
+## Dùng nhanh
 
-**Trên VPS**
+### A. Code đang nằm trên server
 
 ```bash
+# trên server
 cd /srv/myapp
-pvc init                     # in ra KEY đọc + ghi, giữ bí mật
+pvc init                      # in ra KEY
 pvc commit -m "initial"
-pvc serve --port 7777        # mở cổng UDP 7777: ufw allow 7777/udp
+pvc serve --port 7777
+
+# trên laptop
+mkdir myapp && cd myapp
+PVC_KEY=<KEY> pvc connect --addr <IP_SERVER>:7777
+pvc pull
 ```
 
-**Trên laptop**
+### B. Code đang nằm ở laptop, thư mục trên server còn trống (hoặc chỉ có file riêng của server như `.env`)
 
 ```bash
-mkdir myapp && cd myapp
-pvc connect --key=<KEY> --addr <IP_VPS>:7777
-pvc pull
-pvc commit -m "thêm tính năng"
+# trên server: chỉ init, KHÔNG commit
+mkdir -p /srv/myapp && cd /srv/myapp
+pvc init                      # in ra KEY
+pvc serve --port 7777
+
+# trên laptop: ngay trong thư mục source có sẵn
+cd ~/code/myapp
+PVC_KEY=<KEY> pvc connect --addr <IP_SERVER>:7777
+pvc status                    # kiểm tra những file sẽ được đẩy lên
+pvc commit -m "initial import"
 pvc push
 ```
 
-`--addr` là tùy chọn. Nếu không có, pvc tìm máy chủ qua dịch vụ discovery/relay công cộng của iroh, cách này chạy được cả khi hai máy đều nằm sau NAT. Muốn key không bị lưu trong lịch sử shell thì dùng `PVC_KEY=<KEY> pvc connect`.
+`--addr` là tùy chọn. Nếu bỏ, pvc tìm server qua discovery/relay công cộng của iroh, cách này chạy được cả khi hai máy đều nằm sau NAT.
+
+## Bỏ qua file (.pvcignore)
+
+pvc đọc `.gitignore` và `.pvcignore` (cú pháp giống `.gitignore`) trong mọi thư mục. `.git/` và `.pvc/` luôn bị bỏ qua.
+
+```gitignore
+# .pvcignore
+node_modules/
+vendor/
+dist/
+*.log
+.env
+!.env.example
+```
+
+- Tạo file này **trước lần commit đầu tiên** rồi kiểm tra bằng `pvc status`.
+- `.pvcignore` cũng được commit và đồng bộ, nên hai máy dùng chung một bộ quy tắc.
+- File bị ignore trên server (ví dụ `.env` riêng của server) không bao giờ bị pvc ghi đè hay xóa: nếu một lần push định thay file đó bằng nội dung khác, push sẽ bị từ chối.
+- ⚠️ **Nếu một file đã được commit rồi mới cho vào ignore, commit tiếp theo sẽ không còn file đó và lần push sau sẽ XÓA nó trên máy nhận.** Với những file như `.env`, hãy backup trước khi push.
+
+## Chạy trên server Linux (Ubuntu/Debian)
+
+**1. Cài đặt** (bằng user sở hữu thư mục project):
+
+```bash
+sudo apt update && sudo apt install -y build-essential curl
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+source ~/.cargo/env
+cargo install --git https://github.com/java1001/pvc
+```
+
+**2. Mở cổng.** QUIC chạy trên **UDP**:
+
+```bash
+sudo ufw allow 7777/udp
+```
+
+Nếu nhà cung cấp VPS có firewall riêng (Security Group của AWS, firewall của DigitalOcean/Vultr/Hetzner), mở thêm **UDP 7777** ở đó.
+
+**3. Chạy dạng service** để tự bật lại khi server khởi động lại. Lưu nội dung sau vào `/etc/systemd/system/pvc-myapp.service`, thay `deploy` bằng user của bạn và `/srv/myapp` bằng đường dẫn project:
+
+```ini
+[Unit]
+Description=pvc serve for myapp
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=deploy
+WorkingDirectory=/srv/myapp
+ExecStart=/home/deploy/.cargo/bin/pvc serve --port 7777
+Restart=always
+# chỉ cho pvc ghi vào thư mục project
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/srv/myapp
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Sau đó:
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now pvc-myapp
+sudo systemctl status pvc-myapp      # phải thấy "Waiting for connections..."
+journalctl -u pvc-myapp -f           # xem các lần push đến
+```
+
+- **Nhiều project:** mỗi project một service, một thư mục và một cổng riêng (7777, 7778, ...).
+- **Quên key:** chạy `pvc key list` trong thư mục project trên server.
+- **Gặp lỗi "would overwrite or delete local changes in: ...":** lần push sẽ ghi đè lên file vừa được sửa trực tiếp trên server, nên pvc từ chối để giữ lại bản sửa đó. Vào server chạy `pvc commit -m "server edits"`, rồi trên laptop chạy `pvc pull` (tự merge) và `pvc push`. File lạ mà push không đụng tới thì không bao giờ chặn push.
+- pvc chỉ ghi file. Nếu app cần build hay restart sau khi nhận push, anh chạy các bước đó riêng.
 
 ## Các lệnh
 
@@ -48,6 +136,7 @@ pvc push
 | `pvc pull [branch]` | Lấy code về, tự merge nếu hai bên cùng sửa |
 | `pvc push [branch]` | Đẩy commit lên (chỉ fast-forward) |
 | `pvc commit -m MSG` | Snapshot toàn bộ thư mục |
+| `pvc commit -m MSG a.py src/` | Chỉ commit các file/thư mục này, thay đổi khác giữ nguyên |
 | `pvc status` / `pvc log` | Xem thay đổi / lịch sử kèm ngày giờ |
 | `pvc diff [A] [B]` | So sánh working tree, commit, branch, `HEAD~N` |
 | `pvc diff --remote` | So sánh với máy kia, không sửa gì local |

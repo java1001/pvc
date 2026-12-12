@@ -40,10 +40,16 @@ enum Cmd {
     Pull { branch: Option<String> },
     /// Send your commits to the remote
     Push { branch: Option<String> },
-    /// Snapshot the whole working directory
+    /// Record changes: everything, or only the given files/directories
+    ///
+    ///   pvc commit -m "msg"                 everything that changed
+    ///   pvc commit -m "msg" a.py src/       only these files/directories
+    #[command(verbatim_doc_comment)]
     Commit {
         #[arg(short, long)]
         message: String,
+        /// Only commit these files/directories (default: everything)
+        paths: Vec<String>,
     },
     /// Show changed files
     Status,
@@ -153,9 +159,6 @@ async fn run() -> Result<()> {
             let head = repo.head_branch()?;
             let branch = branch.unwrap_or(head.clone());
             store::valid_branch(&branch)?;
-            if branch == head && !repo.is_clean()? {
-                bail!("you have uncommitted changes — run `pvc commit -m ...` first");
-            }
             let c = client(&repo).await?;
             let r = c.get_ref(&branch).await?.ok_or_else(|| anyhow!("remote has no branch {branch}"))?;
             let l = repo.get_ref(&branch)?;
@@ -198,9 +201,10 @@ async fn run() -> Result<()> {
             }
             c.close().await;
         }
-        Cmd::Commit { message } => {
+        Cmd::Commit { message, paths } => {
             let repo = Repo::find()?;
-            match repo.commit(&message)? {
+            let r = if paths.is_empty() { repo.commit(&message)? } else { repo.commit_paths(&message, &paths)? };
+            match r {
                 Some(h) => println!("[{}] {}", &h[..12], message),
                 None => println!("Nothing to commit."),
             }

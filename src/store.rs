@@ -526,6 +526,47 @@ impl Repo {
                 }
             }
         }
+        // Never lose local data: every path we are about to write or delete must currently
+        // hold exactly the old committed version (or already the new one). Untracked or
+        // ignored files that the change doesn't touch are left alone.
+        let mut conflicts = Vec::new();
+        let deleted: HashSet<&str> = changes.iter().filter(|c| c.new.is_none()).map(|c| c.path.as_str()).collect();
+        for c in &changes {
+            let fp = self.target(&c.path)?;
+            let old_h = c.old.as_ref().map(|e| &e.hash);
+            let new_h = c.new.as_ref().map(|e| &e.hash);
+            let ok = match fs::symlink_metadata(&fp) {
+                Ok(m) if m.is_file() => {
+                    let cur = hash(&fs::read(&fp)?);
+                    Some(&cur) == old_h || Some(&cur) == new_h
+                }
+                // a directory where a file goes: fine only if every file inside is being
+                // deleted by this same change (a tracked directory turning into a file)
+                Ok(m) if m.is_dir() => c.old.is_none() && dir_fully_deleted(&fp, &c.path, &deleted),
+                Ok(_) => false,
+                Err(_) => old_h.is_none() || new_h.is_none(),
+            };
+            // a file where a parent directory must go: fine only if that file is being deleted
+            let parents_ok = c.new.is_none()
+                || c.path.match_indices('/').all(|(i, _)| {
+                    let parent = &c.path[..i];
+                    match fs::symlink_metadata(self.root.join(parent)) {
+                        Ok(m) if !m.is_dir() => deleted.contains(parent),
+                        _ => true,
+                    }
+                });
+            if !ok || !parents_ok {
+                conflicts.push(clean(&c.path));
+            }
+        }
+        if !conflicts.is_empty() {
+            let more = if conflicts.len() > 5 { format!(" (+{} more)", conflicts.len() - 5) } else { String::new() };
+            conflicts.truncate(5);
+            bail!(
+                "would overwrite or delete local changes in: {}{more} — commit, move or delete them first",
+                conflicts.join(", ")
+            );
+        }
         let mut old_t = Tree::new();
         let mut new_t = Tree::new();
         for c in &changes {
@@ -750,6 +791,75 @@ impl Repo {
         self.set_ref(&branch, &h)?;
         self.save_head_cache(&self.read_commit(&h)?.tree, &tree);
         self.clear_merge_state();
+        Ok(Some(h))
+    }
+
+    /// Convert a path typed by the user (relative to the current directory) into a repo path
+    pub fn repo_path(&self, arg: &str) -> Result<String> {
+        let abs = std::env::current_dir()?.join(arg);
+        let mut parts: Vec<String> = Vec::new();
+        for c in abs.components() {
+            match c {
+                Component::ParentDir => {
+                    parts.pop();
+                }
+                Component::Normal(x) => parts.push(x.to_string_lossy().to_string()),
+                _ => {}
+            }
+        }
+        let root: Vec<String> = self
+            .root
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(x) => Some(x.to_string_lossy().to_string()),
+                _ => None,
+            })
+            .collect();
+        if parts.len() < root.len() || parts[..root.len()] != root[..] {
+            bail!("{} is outside the repository", clean(arg));
+        }
+        Ok(parts[root.len()..].join("/"))
+    }
+
+    /// Commit only the given files/directories; other changes stay uncommitted
+    pub fn commit_paths(&self, message: &str, args: &[String]) -> Result<Option<String>> {
+        if self.merge_state()?.is_some() {
+            bail!("a merge is in progress — finish it with a full `pvc commit -m ...`");
+        }
+        let branch = self.head_branch()?;
+        let parent = self.get_ref(&branch)?;
+        let head = self.tree_of(&parent)?;
+        let work = self.scan(false)?;
+        let mut tree = head.clone();
+        for arg in args {
+            let p = self.repo_path(arg)?;
+            let hit = |k: &String| p.is_empty() || k == &p || k.starts_with(&format!("{p}/"));
+            let in_work: Vec<&String> = work.keys().filter(|k| hit(k)).collect();
+            let in_head: Vec<String> = head.keys().filter(|k| hit(k)).cloned().collect();
+            if in_work.is_empty() && in_head.is_empty() {
+                bail!("no such file or directory in the repository: {}", clean(arg));
+            }
+            // deletions: tracked files under the path that are gone from disk
+            for k in in_head {
+                if !work.contains_key(&k) {
+                    tree.remove(&k);
+                }
+            }
+            for k in in_work {
+                let e = &work[k];
+                if head.get(k) != Some(e) {
+                    let data = fs::read(self.root.join(safe_path(k)?))?;
+                    self.write_obj(&data)?;
+                    tree.insert(k.clone(), e.clone());
+                }
+            }
+        }
+        if tree == head {
+            return Ok(None);
+        }
+        let h = self.write_commit(parent, None, message, tree.clone())?;
+        self.set_ref(&branch, &h)?;
+        self.save_head_cache(&self.read_commit(&h)?.tree, &tree);
         Ok(Some(h))
     }
 
@@ -1011,6 +1121,29 @@ fn walk_tree(root: &Path) -> Result<Vec<Found>> {
     Ok(out)
 }
 
+/// True if every regular file under `dir` (repo path `rel`) is in `deleted`
+fn dir_fully_deleted(dir: &Path, rel: &str, deleted: &HashSet<&str>) -> bool {
+    let Ok(rd) = fs::read_dir(dir) else { return false };
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        let child = format!("{rel}/{name}");
+        match e.file_type() {
+            Ok(t) if t.is_dir() => {
+                if !dir_fully_deleted(&e.path(), &child, deleted) {
+                    return false;
+                }
+            }
+            Ok(t) if t.is_file() => {
+                if !deleted.contains(child.as_str()) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
 /// (size, mtime in ns, inode, exec bit) used by the stat index
 fn stat_key(m: &fs::Metadata) -> (u64, i128, u64, bool) {
     let mtime = m
@@ -1259,6 +1392,96 @@ mod security_tests {
         assert!(r.is_clean().unwrap(), "clean after checkout to c2");
         assert_eq!(r.tree_of(&Some(c2.clone())).unwrap(), r.read_tree(&r.read_commit(&c2).unwrap().tree).unwrap());
         fs::remove_dir_all(&a).unwrap();
+    }
+
+    #[test]
+    fn checkout_never_loses_local_data() {
+        let d = tmp("guard");
+        let w = |p: &str, c: &str| fs::write(d.join(p), c).unwrap();
+        w("a.txt", "a1");
+        let r = Repo::init(&d).unwrap();
+        let c1 = r.commit("c1").unwrap().unwrap();
+        w("a.txt", "a2");
+        w("b.txt", "b-from-remote");
+        let c2 = r.commit("c2").unwrap().unwrap();
+        let back = |r: &Repo| {
+            let _ = fs::remove_file(d.join("b.txt"));
+            w("a.txt", "a1");
+            r.set_ref("main", &c1).unwrap();
+        };
+        // 1. untracked file the change doesn't touch: allowed, file kept
+        back(&r);
+        w("server-only.txt", "keep me");
+        r.checkout_commit(&Some(c1.clone()), &c2).unwrap();
+        assert_eq!(fs::read_to_string(d.join("server-only.txt")).unwrap(), "keep me");
+        assert_eq!(fs::read_to_string(d.join("b.txt")).unwrap(), "b-from-remote");
+        // 2. untracked file at an incoming path with different content: refused, kept
+        back(&r);
+        w("b.txt", "local b");
+        assert!(r.checkout_commit(&Some(c1.clone()), &c2).is_err());
+        assert_eq!(fs::read_to_string(d.join("b.txt")).unwrap(), "local b");
+        // 3. same, but the file is ignored locally: still refused
+        w(".pvcignore", "b.txt\n");
+        assert!(r.checkout_commit(&Some(c1.clone()), &c2).is_err());
+        assert_eq!(fs::read_to_string(d.join("b.txt")).unwrap(), "local b");
+        fs::remove_file(d.join(".pvcignore")).unwrap();
+        // 4. tracked file modified locally and touched by the change: refused, kept
+        back(&r);
+        w("a.txt", "edited on server");
+        assert!(r.checkout_commit(&Some(c1.clone()), &c2).is_err());
+        assert_eq!(fs::read_to_string(d.join("a.txt")).unwrap(), "edited on server");
+        // 5. incoming file already present with identical content: allowed
+        back(&r);
+        w("b.txt", "b-from-remote");
+        r.checkout_commit(&Some(c1.clone()), &c2).unwrap();
+        r.set_ref("main", &c2).unwrap();
+        // 6. an untracked file sits where an incoming directory must be created: refused
+        fs::create_dir_all(d.join("sub")).unwrap();
+        w("sub/x.txt", "x");
+        let c3 = r.commit("c3").unwrap().unwrap();
+        fs::remove_dir_all(d.join("sub")).unwrap();
+        r.set_ref("main", &c2).unwrap();
+        w("sub", "an untracked file named like the directory");
+        assert!(r.checkout_commit(&Some(c2.clone()), &c3).is_err());
+        assert_eq!(fs::read_to_string(d.join("sub")).unwrap(), "an untracked file named like the directory");
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn commit_only_selected_paths() {
+        let d = tmp("partial");
+        let w = |p: &str, c: &str| {
+            let f = d.join(p);
+            fs::create_dir_all(f.parent().unwrap()).unwrap();
+            fs::write(f, c).unwrap();
+        };
+        w("a.txt", "a1");
+        w("b.txt", "b1");
+        w("src/x.rs", "x1");
+        w("src/y.rs", "y1");
+        let r = Repo::init(&d).unwrap();
+        r.commit("c1").unwrap();
+        w("a.txt", "a2");
+        w("b.txt", "b2");
+        w("src/x.rs", "x2");
+        fs::remove_file(d.join("src/y.rs")).unwrap();
+        w("src/new.rs", "n");
+        // only a.txt
+        r.commit_paths("only a", &[d.join("a.txt").to_string_lossy().to_string()]).unwrap().unwrap();
+        let (_, m, _) = r.status().unwrap();
+        assert_eq!(m, vec!["b.txt".to_string(), "src/x.rs".to_string()]);
+        // a whole directory: modification, deletion and new file inside it
+        r.commit_paths("src", &[d.join("src").to_string_lossy().to_string()]).unwrap().unwrap();
+        let (a, m, del) = r.status().unwrap();
+        assert!(a.is_empty() && del.is_empty());
+        assert_eq!(m, vec!["b.txt".to_string()]);
+        let head = r.tree_of(&r.get_ref("main").unwrap()).unwrap();
+        assert!(head.contains_key("src/new.rs") && !head.contains_key("src/y.rs"));
+        // errors: unknown path, path outside the repo; nothing to commit
+        assert!(r.commit_paths("x", &[d.join("nope.txt").to_string_lossy().to_string()]).is_err());
+        assert!(r.commit_paths("x", &["/etc/passwd".to_string()]).is_err());
+        assert!(r.commit_paths("x", &[d.join("a.txt").to_string_lossy().to_string()]).unwrap().is_none());
+        fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

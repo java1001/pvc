@@ -28,38 +28,141 @@ Sometimes you just want to move code between your own machines (a laptop and a V
 
 ## Install
 
-Requires Rust 1.91+ (`rustup update`).
+Requires Rust 1.91+ and a C compiler (for zstd).
 
 ```bash
-git clone https://github.com/java1001/pvc && cd pvc
-cargo install --path .
+# macOS: xcode-select --install     Ubuntu/Debian: sudo apt install -y build-essential
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh    # if you don't have Rust
+cargo install --git https://github.com/java1001/pvc
+pvc --version
 ```
 
-## Quick start: laptop ↔ VPS
+## Quick start
 
-**On the VPS**
+Pick the case that matches where your code is today. In both, the server runs `pvc serve` and your laptop connects with the key.
+
+### A. The code is on the server
+
+**Server**
 
 ```bash
 cd /srv/myapp
 pvc init                     # prints a read-write KEY — keep it secret
 pvc commit -m "initial"
-pvc serve --port 7777        # open UDP 7777 in your firewall: ufw allow 7777/udp
+pvc serve --port 7777        # open UDP 7777 in your firewall (see below)
 ```
 
-**On your laptop**
+**Laptop**
 
 ```bash
 mkdir myapp && cd myapp
-pvc connect --key=<KEY> --addr <VPS_IP>:7777
+PVC_KEY=<KEY> pvc connect --addr <SERVER_IP>:7777
 pvc pull
 # ...edit code...
 pvc commit -m "add feature"
 pvc push
 ```
 
-`--addr` is optional. Without it, pvc finds the server through iroh's public discovery and relay service, which also works when both machines are behind NAT. To keep the key out of your shell history, use `PVC_KEY=<KEY> pvc connect` instead of `--key`.
+### B. The code is on your laptop, the server folder is empty (or only has server-only files like `.env`)
 
-**The other direction:** any machine can serve. Run `pvc key add` and `pvc serve` on the laptop, then `pvc connect` from the VPS.
+**Server** — init only, don't commit:
+
+```bash
+mkdir -p /srv/myapp && cd /srv/myapp
+pvc init                     # prints the KEY
+pvc serve --port 7777
+```
+
+**Laptop** — inside your existing project:
+
+```bash
+cd ~/code/myapp
+PVC_KEY=<KEY> pvc connect --addr <SERVER_IP>:7777    # "Remote has no commits yet."
+pvc status                   # check what will be uploaded — see "Ignoring files" first
+pvc commit -m "initial import"
+pvc push                     # the files appear in /srv/myapp on the server
+```
+
+`--addr` is optional. Without it, pvc finds the server through iroh's public discovery and relay service, which also works when both machines are behind NAT. `PVC_KEY=...` keeps the key out of your shell history (`--key=<KEY>` works too).
+
+**The other direction:** any machine can serve. Run `pvc key add` and `pvc serve` on the laptop, then `pvc connect` from the server.
+
+## Ignoring files
+
+pvc reads `.gitignore` and `.pvcignore` (same syntax as `.gitignore`) in every directory. `.git/` and `.pvc/` are never tracked. Use `.pvcignore` for things you want out of pvc but not necessarily out of Git:
+
+```gitignore
+# .pvcignore
+node_modules/
+vendor/
+target/
+dist/
+*.log
+.env
+.env.*
+!.env.example
+```
+
+- Create it **before your first commit** and check `pvc status`.
+- `.pvcignore` is itself committed and synced, so both machines use the same rules.
+- Ignored files on the server (for example a server-only `.env`) are never overwritten or deleted by pvc: if a push would replace one with different content, the push is refused.
+- ⚠️ **Ignoring a file that was already committed removes it from the next commit, and the next push deletes it on the receiving machine.** If that file must stay on the server (like `.env`), copy it somewhere safe before you push, or put it back afterwards.
+
+## Running on a Linux server (Ubuntu/Debian)
+
+**1. Install** (as the user that owns the project directory):
+
+```bash
+sudo apt update && sudo apt install -y build-essential curl
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+source ~/.cargo/env
+cargo install --git https://github.com/java1001/pvc
+```
+
+**2. Open the port.** pvc uses QUIC, which runs over **UDP**:
+
+```bash
+sudo ufw allow 7777/udp
+```
+
+If your provider has its own firewall (AWS security groups, DigitalOcean/Vultr/Hetzner cloud firewalls), allow **UDP 7777** there too.
+
+**3. Run it as a service** so it survives reboots. Save this as `/etc/systemd/system/pvc-myapp.service`, replacing `deploy` with your user and `/srv/myapp` with your path:
+
+```ini
+[Unit]
+Description=pvc serve for myapp
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=deploy
+WorkingDirectory=/srv/myapp
+ExecStart=/home/deploy/.cargo/bin/pvc serve --port 7777
+Restart=always
+# hardening: pvc can only write inside the project directory
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/srv/myapp
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Then:
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now pvc-myapp
+sudo systemctl status pvc-myapp      # should show "Waiting for connections..."
+journalctl -u pvc-myapp -f           # see pushes as they arrive
+```
+
+- **Several projects:** one service per project, each with its own directory and port (7777, 7778, ...).
+- **Lost the key?** Run `pvc key list` in the project directory on the server.
+- **"would overwrite or delete local changes in: ..."**: a push would replace files that were edited directly on the server, so pvc refuses and keeps them. On the server run `pvc commit -m "server edits"`, then run `pvc pull` (merges) and `pvc push` from your laptop. Untracked files that a push doesn't touch never block it.
+- pvc only writes files. If your app needs a build or restart after a push, run that separately.
 
 ## Commands
 
@@ -71,6 +174,7 @@ pvc push
 | `pvc pull [branch]` | Fetch and update; merges automatically if both sides changed |
 | `pvc push [branch]` | Send your commits (fast-forward only — pull first if the remote moved) |
 | `pvc commit -m MSG` | Snapshot the whole working directory |
+| `pvc commit -m MSG a.py src/` | Commit only these files/directories; other changes stay uncommitted |
 | `pvc status` | Show added (`+`), modified (`~`) and deleted (`-`) files |
 | `pvc log` | Show history with dates; merge commits are marked `[merge]` |
 | `pvc diff` | Working directory vs the last commit |
@@ -85,7 +189,7 @@ pvc push
 | `pvc key list` | List keys |
 | `pvc key revoke <prefix>` | Revoke a key by the first 8 characters of its token (takes effect immediately) |
 
-Files matched by `.gitignore` or `.pvcignore` are not tracked. `.git/` and `.pvc/` are never tracked.
+Files matched by `.gitignore` or `.pvcignore` are not tracked — see [Ignoring files](#ignoring-files).
 
 ## Merging
 
