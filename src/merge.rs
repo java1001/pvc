@@ -90,7 +90,7 @@ pub fn merge_into_head(repo: &Repo, theirs: &str, label: &str) -> Result<Outcome
     let ours = repo.get_ref(&branch)?;
     let ot = repo.tree_of(&ours)?;
     let Some(ours) = ours else {
-        repo.checkout(&ot, &repo.tree_of(&Some(theirs.to_string()))?)?;
+        repo.checkout_commit(&None, theirs)?;
         repo.set_ref(&branch, theirs)?;
         return Ok(Outcome::FastForward(theirs.into()));
     };
@@ -99,7 +99,7 @@ pub fn merge_into_head(repo: &Repo, theirs: &str, label: &str) -> Result<Outcome
     }
     let tt = repo.tree_of(&Some(theirs.to_string()))?;
     if repo.is_ancestor(&ours, theirs)? {
-        repo.checkout(&ot, &tt)?;
+        repo.checkout_commit(&Some(ours.clone()), theirs)?;
         repo.set_ref(&branch, theirs)?;
         return Ok(Outcome::FastForward(theirs.into()));
     }

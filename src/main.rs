@@ -1,6 +1,7 @@
 mod diff;
 mod merge;
 mod net;
+mod pack;
 mod store;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -163,7 +164,7 @@ async fn run() -> Result<()> {
                 c.close().await;
                 return Ok(());
             }
-            c.fetch(&repo, &r, l.as_deref()).await?;
+            c.fetch(&repo, &r).await?;
             c.close().await;
             if branch == head {
                 // fast-forward, or three-way merge if both sides changed
@@ -234,7 +235,7 @@ async fn run() -> Result<()> {
                 let c = client(&repo).await?;
                 let r = c.get_ref(&branch).await?.ok_or_else(|| anyhow!("remote has no branch {branch}"))?;
                 let l = repo.get_ref(&branch)?;
-                c.fetch(&repo, &r, l.as_deref()).await?; // only downloads objects; branches and files are untouched
+                c.fetch(&repo, &r).await?; // only downloads objects; branches and files are untouched
                 c.close().await;
                 println!("local {} → remote {}\n", l.as_deref().map(|h| &h[..12]).unwrap_or("(empty)"), &r[..12]);
                 (Side::Commit(repo.tree_of(&l)?), Side::Commit(repo.tree_of(&Some(r))?))

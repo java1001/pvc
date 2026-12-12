@@ -108,26 +108,48 @@ While a merge is in progress, `push`, `pull` and `switch` are blocked, and `comm
 
 ## How it works
 
-- **Storage:** content-addressed objects in `.pvc/objects` (BLAKE3). A commit is a JSON snapshot of the whole file tree. Merge commits have two parents.
+- **Objects:** content-addressed by BLAKE3 of their uncompressed bytes, stored zstd-compressed in `.pvc/objects`.
+- **Trees:** one object per directory (a Merkle tree, like Git). A commit points at a root tree, so a commit is a few hundred bytes, and unchanged directories are shared between commits and skipped during transfer. Merge commits have two parents.
+- **Index:** `.pvc/index` caches each file's size, mtime and inode, so `status` and `commit` only re-read files that changed. Files modified in the last 2 seconds are never trusted from the cache (the "racy timestamp" problem Git also handles).
+- **Transfer:** the sender walks each new commit's tree against its parent and sends only changed objects, oldest first. A changed file or directory is sent as a zstd delta that uses its previous version as a dictionary. Everything else in a batch is compressed together with zstd long-distance matching, so similar files compress against each other.
 - **Key:** `base32(server public key ‖ 256-bit secret token)`. The client uses the public key to verify it is talking to the right server. The server checks the token in constant time.
-- **Transport:** QUIC with TLS 1.3 via iroh. Each request is one stream. The server reads and checks the 64-byte token before it reads any request data.
+- **Network:** QUIC with TLS 1.3 via iroh. Each request is one stream. The server reads and checks the 64-byte token before it reads any request data.
 - **Relays:** by default pvc uses the public relay and discovery servers run by n0 (the iroh team). Relays forward encrypted packets and cannot read your code. You can self-host [`iroh-relay`](https://github.com/n0-computer/iroh), or skip relays entirely with `--addr`.
+
+## Performance
+
+pvc 0.2 vs Git 2.43, on real source trees (git commit signing off, release build, 2-core Linux VM, loopback network; median of several runs):
+
+| | ripgrep (230 files) | tokio (890 files) | cargo (3,000 files) |
+|---|---|---|---|
+| first commit | **32 ms** / 62 ms | **80 ms** / 120 ms | **239 ms** / 331 ms |
+| `status` | 4 ms / **3 ms** | 6 ms / **5 ms** | 22 ms / **18 ms** |
+| commit 10 changed files | **9 ms** / 13 ms | **12 ms** / 15 ms | 38 ms / **34 ms** |
+| `log` | 4 ms / **3 ms** | 4 ms / **3 ms** | 4 ms / **3 ms** |
+| clone | **95 ms** / 166 ms | **216 ms** / 317 ms | **661 ms** / 796 ms |
+| clone size on the wire | 0.70 MB / 0.70 MB | **1.36 MB** / 1.62 MB | **4.43 MB** / 5.01 MB |
+| push 10 changed files | **22 ms** / 122 ms | **24 ms** / 129 ms | **49 ms** / 168 ms |
+| repo size on disk | 0.85 MB / **0.75 MB** | 1.99 MB / **1.74 MB** | 6.47 MB / **5.51 MB** |
+
+(pvc / git; **bold** = faster or smaller.) Git's on-disk size is after `git gc`. A small push carries a fixed QUIC/TLS handshake overhead of a few KB to a few tens of KB per connection; the changed data itself is sent as deltas. On a 15,000-file tree, Git is still ahead on `status` (pvc ~100 ms vs Git ~80 ms on this 2-core machine) and on clone size when many files are near-duplicates of each other (pvc doesn't do cross-file deltas yet).
 
 ## Security
 
 Summary (details in [SECURITY.md](SECURITY.md)):
 
 - All traffic is encrypted end-to-end. Server identity is pinned by the key, which prevents man-in-the-middle attacks.
-- Every received object is hash-verified. File paths are validated: no `..`, no absolute paths, nothing inside `.pvc/` or `.git/`, including case and Unicode variants. pvc never writes through symlinks.
+- Every received object is hash-verified after decompression, with size limits against decompression bombs. Trees must be canonical, and their expanded size is checked in O(objects) against "tree bombs". File paths are validated: no `..`, no absolute paths, nothing inside `.pvc/` or `.git/`, including case and Unicode variants. pvc never writes through symlinks.
 - Push is fast-forward only and never overwrites uncommitted changes on the receiving machine.
 - Read-only keys, instant revocation, and key files stored with `0600` permissions.
 - **Anyone with a read-write key can push code to your machine.** pvc never runs that code. Your build scripts, `npm install` or `make` might. Treat a read-write key like an SSH key.
 
 ## Limitations
 
-- Commits are full snapshots. Identical files are stored once, but there is no compression or delta encoding yet, so this is not suited to huge repos or large binary assets.
+- No cross-file delta compression yet (only file-vs-its-previous-version and whole-batch compression), so repos full of near-duplicate files are larger than with Git.
+- Objects are stored one file each (no packfiles), and objects larger than 200 MB are refused, so pvc is not suited to large binary assets.
 - No history rewriting, tags, or partial clones.
 - Tested on Linux and macOS. Windows is untested.
+- 0.2 changed the storage format. Repositories created by 0.1 must be re-created.
 
 ## Development
 

@@ -62,6 +62,10 @@ pvc push
 - Một bên xóa, một bên sửa: giữ bản sửa và báo conflict.
 - File nhị phân bị sửa cả hai bên: giữ bản local và báo conflict.
 
+## Hiệu năng
+
+So với Git 2.43 trên source thật: commit lần đầu, clone và push nhanh hơn git; dung lượng clone nhỏ hơn git ở tokio và cargo; `status` và `log` ngang git. Bảng chi tiết xem [README.md](README.md#performance).
+
 ## Bảo mật
 
 Đường truyền mã hóa end-to-end, key xác thực luôn danh tính máy chủ, mọi file nhận về đều được kiểm tra hash và đường dẫn, pvc không bao giờ ghi qua symlink, có key read-only và thu hồi key ngay lập tức. **Ai có key đọc + ghi thì push được code vào máy anh**, nên hãy giữ key đó như giữ SSH key. Chi tiết xem [SECURITY.md](SECURITY.md).

@@ -1,6 +1,8 @@
 //! Network protocol: QUIC over iroh (end-to-end encrypted, NAT traversal, relay fallback).
 //! One request per stream: the client sends a 64-byte token + Req, the server replies with Resp.
+use crate::pack;
 use crate::store::{Repo, Token, valid_branch, valid_hash};
+use std::collections::HashSet;
 use anyhow::{Context, Result, anyhow, bail};
 use iroh::{Endpoint, EndpointAddr, EndpointId, endpoint::presets};
 use serde::{Deserialize, Serialize};
@@ -8,18 +10,20 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
-pub const ALPN: &[u8] = b"pvc/2";
+pub const ALPN: &[u8] = b"pvc/4";
 const MAX_MSG: usize = 256 * 1024 * 1024;
 const BATCH_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
 enum Req {
     GetRef { branch: String },
-    /// commits reachable from `want`, stopping at commits the client already has
-    GetCommits { want: String, haves: Vec<String> },
-    GetObjects { hashes: Vec<String> },
+    /// Objects needed to go from `haves` (commits the client has) to `want`, as a stream of
+    /// full/delta objects in dependency order. `skip` resumes after a batch.
+    Fetch { want: String, haves: Vec<String>, skip: u64 },
+    /// Which of these objects the server doesn't have
     Missing { hashes: Vec<String> },
-    Upload { objects: Vec<(String, Vec<u8>)> },
+    /// Objects in dependency order (delta bases first), sealed with `pack::seal`
+    Upload { z: Vec<u8> },
     Push { branch: String, old: Option<String>, new: String },
 }
 
@@ -28,8 +32,16 @@ enum Resp {
     Err(String),
     Ref(Option<String>),
     Hashes(Vec<String>),
-    Objects(Vec<(String, Vec<u8>)>),
+    /// `z` = sealed batch of objects; `count` = how many plan items it covers
+    Pack { z: Vec<u8>, count: u64, done: bool },
     Ok,
+}
+
+fn check_hashes(v: &[String]) -> Result<()> {
+    if v.len() > 5_000_000 || !v.iter().all(|h| valid_hash(h)) {
+        bail!("invalid hash list");
+    }
+    Ok(())
 }
 
 // ---------- KEY = endpoint id (32B) + token (32B), base32 ----------
@@ -159,31 +171,34 @@ async fn handle(repo: &Repo, role: &str, req: Req, push_lock: &Mutex<()>) -> Res
     }
     Ok(match req {
         Req::GetRef { branch } => Resp::Ref(repo.get_ref(&branch)?),
-        Req::GetCommits { want, haves } => {
+        Req::Fetch { want, haves, skip } => {
+            check_hashes(&haves)?;
             if !repo.has(&want) {
                 bail!("unknown commit {want}");
             }
-            let haves: std::collections::HashSet<String> = haves.into_iter().collect();
-            let out = repo.reachable(&want, &haves)?;
-            Resp::Hashes(out)
-        }
-        Req::GetObjects { hashes } => {
-            let mut out = vec![];
+            let haves: HashSet<String> = haves.into_iter().collect();
+            let plan = pack::plan(repo, &want, &haves)?;
+            let mut objects = vec![];
             let mut size = 0;
-            for h in hashes {
-                let d = repo.read_obj(&h)?;
-                size += d.len();
-                out.push((h, d));
+            let start = (skip as usize).min(plan.len());
+            for it in &plan[start..] {
+                let o = pack::encode(repo, it)?;
+                size += o.size();
+                objects.push(o);
                 if size > BATCH_BYTES {
-                    break; // the client will ask for the rest
+                    break; // the client asks again with a larger `skip`
                 }
             }
-            Resp::Objects(out)
+            let done = start + objects.len() >= plan.len();
+            Resp::Pack { z: pack::seal(&objects)?, count: objects.len() as u64, done }
         }
-        Req::Missing { hashes } => Resp::Hashes(hashes.into_iter().filter(|h| !repo.has(h)).collect()),
-        Req::Upload { objects } => {
-            for (h, d) in objects {
-                repo.put_verified(&h, &d)?;
+        Req::Missing { hashes } => {
+            check_hashes(&hashes)?;
+            Resp::Hashes(hashes.into_iter().filter(|h| !repo.has(h)).collect())
+        }
+        Req::Upload { z } => {
+            for o in &pack::open(&z, MAX_MSG as u64)? {
+                pack::apply(repo, o)?;
             }
             Resp::Ok
         }
@@ -203,24 +218,12 @@ async fn handle(repo: &Repo, role: &str, req: Req, push_lock: &Mutex<()>) -> Res
                 && !repo.is_ancestor(o, &new)? {
                     bail!("not a fast-forward — pull first");
                 }
-            for c in &commits {
-                let cm = repo.read_commit(c)?;
-                for p in cm.parent.iter().chain(cm.merge.iter()) {
-                    if !repo.has(p) {
-                        bail!("missing parent commit");
-                    }
-                }
-                for e in cm.tree.values() {
-                    if !repo.has(&e.hash) {
-                        bail!("missing file data");
-                    }
-                }
-            }
+            repo.verify_complete(&commits)?;
             if repo.head_branch()? == branch {
                 if !repo.is_clean()? {
                     bail!("the receiving machine has uncommitted changes — refusing to overwrite");
                 }
-                repo.checkout(&repo.tree_of(&old)?, &repo.tree_of(&Some(new.clone()))?)?;
+                repo.checkout_commit(&old, &new)?;
             }
             repo.set_ref(&branch, &new)?;
             println!("received push: {branch} -> {}", &new[..12]);
@@ -269,55 +272,61 @@ impl Client {
         }
     }
 
-    /// Download missing objects into the local repo (each one hash-verified)
-    async fn fetch_objects(&self, repo: &Repo, mut want: Vec<String>) -> Result<()> {
-        want.retain(|h| !repo.has(h));
-        while !want.is_empty() {
-            let Resp::Objects(objs) = self.call(Req::GetObjects { hashes: want.clone() }).await? else { bail!("unexpected response") };
-            let before = want.len();
-            for (h, d) in &objs {
-                // accept only objects we asked for, and only if the hash matches
-                if want.contains(h) {
-                    repo.put_verified(h, d)?;
-                }
+    /// Download everything needed for commit `want`. Objects arrive as full or delta zstd
+    /// frames; each is decompressed (size-limited) and hash-verified before it is stored.
+    pub async fn fetch(&self, repo: &Repo, want: &str) -> Result<()> {
+        if repo.has(want) && repo.verify_complete(&[want.to_string()]).is_ok() {
+            return Ok(());
+        }
+        let haves = repo.all_commits()?;
+        let mut skip = 0u64;
+        loop {
+            let Resp::Pack { z, count, done } = self.call(Req::Fetch { want: want.into(), haves: haves.clone(), skip }).await? else {
+                bail!("unexpected response")
+            };
+            let objects = pack::open(&z, MAX_MSG as u64)?;
+            if objects.len() as u64 != count || (objects.is_empty() && !done) {
+                bail!("remote sent a malformed batch");
             }
-            want.retain(|h| !repo.has(h));
-            if want.len() == before {
-                bail!("remote did not return the requested data");
+            for o in &objects {
+                pack::apply(repo, o)?;
+            }
+            skip += count;
+            if done {
+                break;
             }
         }
-        Ok(())
-    }
-
-    /// Download everything needed for commit `want`
-    pub async fn fetch(&self, repo: &Repo, want: &str, local: Option<&str>) -> Result<()> {
-        let haves = match local {
-            Some(h) => repo.history(h, None)?,
-            None => vec![],
-        };
-        let Resp::Hashes(commits) = self.call(Req::GetCommits { want: want.into(), haves }).await? else { bail!("unexpected response") };
-        self.fetch_objects(repo, commits.clone()).await?;
-        let blobs = repo.objects_for(&commits)?;
-        self.fetch_objects(repo, blobs).await
+        // the remote must have sent a complete history for `want`
+        let haves_set: HashSet<String> = haves.into_iter().collect();
+        let commits = repo.reachable(want, &haves_set)?;
+        if commits.first().map(|c| c.as_str()) != Some(want) {
+            bail!("remote did not send the requested commit");
+        }
+        repo.verify_complete(&commits)
     }
 
     pub async fn push(&self, repo: &Repo, branch: &str, old: Option<String>, new: &str) -> Result<()> {
-        let commits = repo.history(new, old.as_deref())?;
-        let all = repo.objects_for(&commits)?;
-        let Resp::Hashes(missing) = self.call(Req::Missing { hashes: all }).await? else { bail!("unexpected response") };
+        let haves: HashSet<String> = match &old {
+            Some(o) => repo.history(o, None)?.into_iter().collect(),
+            None => HashSet::new(),
+        };
+        let plan = pack::plan(repo, new, &haves)?;
+        let hashes: Vec<String> = plan.iter().map(|i| i.hash.clone()).collect();
+        let Resp::Hashes(missing) = self.call(Req::Missing { hashes }).await? else { bail!("unexpected response") };
+        let missing: HashSet<String> = missing.into_iter().collect();
         let mut batch = vec![];
         let mut size = 0;
-        for h in missing {
-            let d = repo.read_obj(&h)?;
-            size += d.len();
-            batch.push((h, d));
+        for it in plan.iter().filter(|i| missing.contains(&i.hash)) {
+            let o = pack::encode(repo, it)?;
+            size += o.size();
+            batch.push(o);
             if size > BATCH_BYTES {
-                self.call(Req::Upload { objects: std::mem::take(&mut batch) }).await?;
+                self.call(Req::Upload { z: pack::seal(&std::mem::take(&mut batch))? }).await?;
                 size = 0;
             }
         }
         if !batch.is_empty() {
-            self.call(Req::Upload { objects: batch }).await?;
+            self.call(Req::Upload { z: pack::seal(&batch)? }).await?;
         }
         self.call(Req::Push { branch: branch.into(), old, new: new.into() }).await?;
         Ok(())
@@ -332,7 +341,8 @@ impl Client {
 #[cfg(test)]
 mod attack_tests {
     use super::*;
-    use crate::store::{Commit, Entry, Tree, hash};
+    use crate::pack::WireObj;
+    use crate::store::{Commit, KIND_DIR, KIND_FILE, TreeEnt, compress, compress_delta, encode_commit, encode_tree, hash};
     use iroh::endpoint::RelayMode;
 
     async fn local_ep(sk: Option<iroh::SecretKey>, alpn: bool) -> Endpoint {
@@ -429,11 +439,36 @@ mod attack_tests {
         let _ = std::fs::remove_dir_all(&e.dir);
     }
 
+    fn full(data: &[u8]) -> (String, WireObj) {
+        let h = hash(data);
+        (h.clone(), WireObj::Full { hash: h, z: compress(data).unwrap() })
+    }
+    fn tree_obj(ents: Vec<(&str, u8, &str)>) -> Vec<u8> {
+        encode_tree(&ents.into_iter().map(|(n, k, h)| TreeEnt { name: n.into(), kind: k, hash: h.into() }).collect::<Vec<_>>())
+    }
+    fn commit_obj(parent: Option<String>, tree: &str) -> Vec<u8> {
+        encode_commit(&Commit { parent, merge: None, message: "evil".into(), time: 0, tree: tree.into() })
+    }
+    async fn head(e: &Env) -> String {
+        let Resp::Ref(Some(h)) = call(&e.conn, &e.rw, Req::GetRef { branch: "main".into() }).await else { panic!() };
+        h
+    }
+    /// Upload `objs` then try to push `commit` on top of the current head
+    async fn try_push(e: &Env, objs: Vec<WireObj>, commit: &str) -> Resp {
+        let h = head(e).await;
+        let up = call(&e.conn, &e.rw, Req::Upload { z: pack::seal(&objs).unwrap() }).await;
+        if is_err(&up) {
+            return up;
+        }
+        call(&e.conn, &e.rw, Req::Push { branch: "main".into(), old: Some(h), new: commit.into() }).await
+    }
+
     #[tokio::test]
     async fn read_only_token_cannot_write() {
         let e = setup("ro").await;
         assert!(matches!(call(&e.conn, &e.ro, Req::GetRef { branch: "main".into() }).await, Resp::Ref(Some(_))));
-        assert!(is_err(&call(&e.conn, &e.ro, Req::Upload { objects: vec![(hash(b"x"), b"x".to_vec())] }).await));
+        assert!(matches!(call(&e.conn, &e.ro, Req::Fetch { want: head(&e).await, haves: vec![], skip: 0 }).await, Resp::Pack { .. }));
+        assert!(is_err(&call(&e.conn, &e.ro, Req::Upload { z: pack::seal(&vec![full(b"x").1]).unwrap() }).await));
         assert!(is_err(&call(&e.conn, &e.ro, Req::Push { branch: "main".into(), old: None, new: hash(b"x") }).await));
         let _ = std::fs::remove_dir_all(&e.dir);
     }
@@ -441,49 +476,105 @@ mod attack_tests {
     #[tokio::test]
     async fn rw_token_cannot_escape_repo_or_touch_pvc_dir() {
         let e = setup("escape").await;
-        let Resp::Ref(Some(head)) = call(&e.conn, &e.rw, Req::GetRef { branch: "main".into() }).await else { panic!() };
-        let blob = b"{\"evil\":true}".to_vec();
-        for evil_path in ["../outside.txt", ".PVC/tokens.json", ".pvc/tokens.json", "/tmp/x", "a/../../x", ".Pvc./refs/main"] {
-            let mut tree = Tree::new();
-            tree.insert(evil_path.into(), Entry { hash: hash(&blob), exec: false });
-            let c = serde_json::to_vec(&Commit { parent: Some(head.clone()), merge: None, message: "evil".into(), time: 0, tree }).unwrap();
-            let ch = hash(&c);
-            assert!(matches!(call(&e.conn, &e.rw, Req::Upload { objects: vec![(hash(&blob), blob.clone()), (ch.clone(), c)] }).await, Resp::Ok));
-            let r = call(&e.conn, &e.rw, Req::Push { branch: "main".into(), old: Some(head.clone()), new: ch }).await;
-            assert!(is_err(&r), "push with path {evil_path} must be rejected");
+        let before = head(&e).await;
+        let (bh, blob) = full(b"{\"evil\":true}");
+        // names a tree object must never contain
+        for evil_name in ["..", ".", ".PVC", ".pvc", ".Pvc.", ".git", "a/b", "/etc", "x\u{1b}[2J", ""] {
+            for kind in [KIND_FILE, KIND_DIR] {
+                let inner = tree_obj(vec![("tokens.json", KIND_FILE, &bh)]);
+                let inner_h = hash(&inner);
+                let target = if kind == KIND_DIR { inner_h.clone() } else { bh.clone() };
+                let root = tree_obj(vec![(evil_name, kind, &target)]);
+                let c = commit_obj(Some(before.clone()), &hash(&root));
+                let objs = vec![full(b"{\"evil\":true}").1, full(&inner).1, full(&root).1, full(&c).1];
+                let r = try_push(&e, objs, &hash(&c)).await;
+                assert!(is_err(&r), "push with name {evil_name:?} (kind {kind}) must be rejected");
+            }
         }
-        // tokens.json intact, branch unchanged
+        let _ = blob;
         let toks: Vec<Token> = serde_json::from_slice(&std::fs::read(e.dir.join(".pvc/tokens.json")).unwrap()).unwrap();
         assert_eq!(toks.len(), 2);
-        assert!(matches!(call(&e.conn, &e.rw, Req::GetRef { branch: "main".into() }).await, Resp::Ref(Some(h)) if h == head));
-        // wrong object hash, bad branch name, bad hash
-        assert!(is_err(&call(&e.conn, &e.rw, Req::Upload { objects: vec![(hash(b"a"), b"b".to_vec())] }).await));
+        assert_eq!(head(&e).await, before);
+        // wrong hash (full and delta), bad branch name, bad hashes
+        let (h, _) = full(b"a");
+        assert!(is_err(&call(&e.conn, &e.rw, Req::Upload { z: pack::seal(&vec![WireObj::Full { hash: h.clone(), z: compress(b"b").unwrap() }]).unwrap() }).await));
+        let base = hash(b"hello");
+        assert!(is_err(&call(&e.conn, &e.rw, Req::Upload { z: pack::seal(&vec![WireObj::Delta { hash: hash(b"zzz"), base: base.clone(), z: compress_delta(b"other", b"hello").unwrap() }]).unwrap() }).await));
+        // delta against a base the server doesn't have
+        assert!(is_err(&call(&e.conn, &e.rw, Req::Upload { z: pack::seal(&vec![WireObj::Delta { hash: hash(b"q"), base: hash(b"nope"), z: compress_delta(b"q", b"nope").unwrap() }]).unwrap() }).await));
         assert!(is_err(&call(&e.conn, &e.rw, Req::GetRef { branch: "../tokens.json".into() }).await));
-        assert!(is_err(&call(&e.conn, &e.rw, Req::GetObjects { hashes: vec!["../../tokens.json".into()] }).await));
+        assert!(is_err(&call(&e.conn, &e.rw, Req::Missing { hashes: vec!["../../tokens.json".into()] }).await));
+        assert!(is_err(&call(&e.conn, &e.rw, Req::Fetch { want: "../x".into(), haves: vec![], skip: 0 }).await));
+        let _ = std::fs::remove_dir_all(&e.dir);
+    }
+
+    #[tokio::test]
+    async fn rejects_bombs_and_non_canonical_trees() {
+        let e = setup("bombs").await;
+        let before = head(&e).await;
+        // 1. decompression bomb: 300 MB of zeros compresses to ~10 KB
+        let zeros = vec![0u8; 300 * 1024 * 1024];
+        let bomb = WireObj::Full { hash: hash(&zeros), z: compress(&zeros).unwrap() };
+        drop(zeros);
+        assert!(is_err(&call(&e.conn, &e.rw, Req::Upload { z: pack::seal(&vec![bomb]).unwrap() }).await));
+        // 1b. batch bomb: a sealed batch that inflates past the message limit
+        let big = vec![0u8; 300 * 1024 * 1024];
+        let sealed = pack::seal(&[WireObj::Raw { hash: hash(&big), data: big }]).unwrap();
+        assert!(sealed.len() < 1024 * 1024);
+        assert!(is_err(&call(&e.conn, &e.rw, Req::Upload { z: sealed }).await));
+        // 1c. raw object whose hash doesn't match
+        assert!(is_err(&call(&e.conn, &e.rw, Req::Upload { z: pack::seal(&[WireObj::Raw { hash: hash(b"a"), data: b"b".to_vec() }]).unwrap() }).await));
+        // 2. tree bomb: each level references the previous level twice -> 2^40 files
+        let (fh, f) = full(b"x");
+        let mut objs = vec![f];
+        let mut prev = tree_obj(vec![("a", KIND_FILE, &fh), ("b", KIND_FILE, &fh)]);
+        for _ in 0..40 {
+            let h = hash(&prev);
+            objs.push(full(&prev).1);
+            prev = tree_obj(vec![("a", KIND_DIR, &h), ("b", KIND_DIR, &h)]);
+        }
+        objs.push(full(&prev).1);
+        let c = commit_obj(Some(before.clone()), &hash(&prev));
+        objs.push(full(&c).1);
+        let t = std::time::Instant::now();
+        let r = try_push(&e, objs, &hash(&c)).await;
+        assert!(is_err(&r), "tree bomb must be rejected");
+        assert!(t.elapsed().as_secs() < 30);
+        // 3. unsorted / duplicate entries
+        for ents in [vec![("b", KIND_FILE, fh.as_str()), ("a", KIND_FILE, &fh)], vec![("a", KIND_FILE, fh.as_str()), ("a", KIND_FILE, &fh)]] {
+            let t = tree_obj(ents);
+            let c = commit_obj(Some(before.clone()), &hash(&t));
+            assert!(is_err(&try_push(&e, vec![full(b"x").1, full(&t).1, full(&c).1], &hash(&c)).await));
+        }
+        // 4. empty sub-directory, unknown kind
+        let empty = tree_obj(vec![]);
+        let t = tree_obj(vec![("d", KIND_DIR, &hash(&empty))]);
+        let c = commit_obj(Some(before.clone()), &hash(&t));
+        assert!(is_err(&try_push(&e, vec![full(&empty).1, full(&t).1, full(&c).1], &hash(&c)).await));
+        let t = tree_obj(vec![("f", 7, &fh)]);
+        let c = commit_obj(Some(before.clone()), &hash(&t));
+        assert!(is_err(&try_push(&e, vec![full(b"x").1, full(&t).1, full(&c).1], &hash(&c)).await));
+        assert_eq!(head(&e).await, before);
         let _ = std::fs::remove_dir_all(&e.dir);
     }
 
     #[tokio::test]
     async fn push_must_be_fast_forward_and_complete() {
         let e = setup("ff").await;
-        let Resp::Ref(Some(head)) = call(&e.conn, &e.rw, Req::GetRef { branch: "main".into() }).await else { panic!() };
-        // commit that doesn't descend from head (parent = None) -> rejected
-        let blob = b"x".to_vec();
-        let mut tree = Tree::new();
-        tree.insert("b.txt".into(), Entry { hash: hash(&blob), exec: false });
-        let c = serde_json::to_vec(&Commit { parent: None, merge: None, message: "rewrite history".into(), time: 0, tree: tree.clone() }).unwrap();
-        let ch = hash(&c);
-        call(&e.conn, &e.rw, Req::Upload { objects: vec![(hash(&blob), blob.clone()), (ch.clone(), c)] }).await;
-        assert!(is_err(&call(&e.conn, &e.rw, Req::Push { branch: "main".into(), old: Some(head.clone()), new: ch.clone() }).await));
-        // `old` doesn't match the current ref -> rejected
-        assert!(is_err(&call(&e.conn, &e.rw, Req::Push { branch: "main".into(), old: None, new: ch }).await));
-        // commit referencing a file that was never uploaded -> rejected
-        let mut t2 = Tree::new();
-        t2.insert("c.txt".into(), Entry { hash: hash(b"never uploaded"), exec: false });
-        let c2 = serde_json::to_vec(&Commit { parent: Some(head.clone()), merge: None, message: "m".into(), time: 0, tree: t2 }).unwrap();
-        let c2h = hash(&c2);
-        call(&e.conn, &e.rw, Req::Upload { objects: vec![(c2h.clone(), c2)] }).await;
-        assert!(is_err(&call(&e.conn, &e.rw, Req::Push { branch: "main".into(), old: Some(head.clone()), new: c2h }).await));
+        let before = head(&e).await;
+        let (fh, f) = full(b"x");
+        let t = tree_obj(vec![("b.txt", KIND_FILE, &fh)]);
+        // history rewrite: commit without the current head as ancestor
+        let c = commit_obj(None, &hash(&t));
+        call(&e.conn, &e.rw, Req::Upload { z: pack::seal(&vec![f, full(&t).1, full(&c).1]).unwrap() }).await;
+        assert!(is_err(&call(&e.conn, &e.rw, Req::Push { branch: "main".into(), old: Some(before.clone()), new: hash(&c) }).await));
+        // stale `old`
+        assert!(is_err(&call(&e.conn, &e.rw, Req::Push { branch: "main".into(), old: None, new: hash(&c) }).await));
+        // commit referencing a file that was never uploaded
+        let t2 = tree_obj(vec![("c.txt", KIND_FILE, &hash(b"never uploaded"))]);
+        let c2 = commit_obj(Some(before.clone()), &hash(&t2));
+        assert!(is_err(&try_push(&e, vec![full(&t2).1, full(&c2).1], &hash(&c2)).await));
+        assert_eq!(head(&e).await, before);
         let _ = std::fs::remove_dir_all(&e.dir);
     }
 

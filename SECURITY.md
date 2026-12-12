@@ -30,6 +30,13 @@ Every path in a received commit must pass all of these checks before any file is
 
 Branch names are limited to `[A-Za-z0-9._-]`. Object IDs must be 64 lowercase hex characters.
 
+## Malformed data
+
+- **Decompression bombs:** objects are capped at 200 MB and batches at 256 MB after decompression. Frames that declare their size are decoded into a buffer of exactly that size, so a frame that lies fails instead of growing.
+- **Tree bombs:** a tiny DAG of trees can expand to billions of paths. Before checkout, pvc counts the files a tree adds relative to its parent with memoization (O(unique objects)) and rejects anything above 1,000,000 files, 250,000 directories or depth 128.
+- **Canonical trees:** entries must be sorted, unique, use known kinds, and contain no empty sub-directories. Names are validated individually (no `/`, `..`, control characters, `.pvc`/`.git` variants).
+- **Deltas:** the base must already be present on the receiver, and the reconstructed object must match its hash.
+
 ## Push rules
 
 - Fast-forward only. The new commit must descend from the server's current branch head, verified on the server.
@@ -45,7 +52,9 @@ Branch names are limited to `[A-Za-z0-9._-]`. Object IDs must be 64 lowercase he
 - writing or deleting through symlinked directories, and writing through a symlinked file
 - commits with malformed parent hashes or forbidden paths
 - terminal escape sanitization
-- **over the network, against a live server:** wrong token with a 64 MB body (rejected immediately), 200 random/truncated requests plus an oversized length prefix (server survives), read-only key attempting writes, read-write key pushing paths like `../x` and `.PVC/tokens.json`, a non-fast-forward history rewrite, a stale `old` ref, and a commit referencing missing files
+- tree round-trip determinism, the stat index catching same-size edits, `.gitignore`/`.pvcignore` semantics (nested files, `!` whitelists, ignored directories), and diff-based checkout (add/modify/delete, file ↔ directory)
+- delta round-trip, tampered deltas, frames that aren't zstd or don't match their hash
+- **over the network, against a live server:** a 300 MB decompression bomb, a 300 MB batch bomb, a 2^40-file tree bomb (rejected in well under a second), unsorted/duplicate/empty/unknown-kind tree entries, forbidden names in trees (`..`, `.PVC`, `a/b`, ...), deltas against missing bases, wrong token with a 64 MB body (rejected immediately), 200 random/truncated requests plus an oversized length prefix (server survives), read-only key attempting writes, read-write key pushing paths like `../x` and `.PVC/tokens.json`, a non-fast-forward history rewrite, a stale `old` ref, and a commit referencing missing files
 
 Dependencies are checked with `cargo audit`. At the time of writing there are no known vulnerabilities. The only warning is an unmaintained transitive dependency (`chrono`), pulled in by iroh on Windows only.
 
