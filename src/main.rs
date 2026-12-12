@@ -1,0 +1,341 @@
+mod diff;
+mod merge;
+mod net;
+mod store;
+
+use anyhow::{Context, Result, anyhow, bail};
+use clap::{Parser, Subcommand};
+use serde::{Deserialize, Serialize};
+use std::net::SocketAddr;
+use store::{Repo, Token};
+
+#[derive(Parser)]
+#[command(name = "pvc", version, about = "Peer version control — sync source code between your machines with a single key")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Create a repo in the current directory and print a KEY
+    Init,
+    /// Let other machines pull from / push to this one
+    Serve {
+        /// Fixed UDP port (optional; useful for servers and LANs)
+        #[arg(long)]
+        port: Option<u16>,
+    },
+    /// Connect this directory to the machine that issued KEY
+    Connect {
+        /// The KEY (or set PVC_KEY so it doesn't end up in your shell history)
+        #[arg(long, env = "PVC_KEY", hide_env_values = true)]
+        key: String,
+        /// Direct address ip:port (optional; skips discovery)
+        #[arg(long)]
+        addr: Option<SocketAddr>,
+    },
+    /// Fetch and update from the remote (merges if both sides changed)
+    Pull { branch: Option<String> },
+    /// Send your commits to the remote
+    Push { branch: Option<String> },
+    /// Snapshot the whole working directory
+    Commit {
+        #[arg(short, long)]
+        message: String,
+    },
+    /// Show changed files
+    Status,
+    /// Compare two versions
+    ///
+    ///   pvc diff                 working tree vs last commit
+    ///   pvc diff a1b2            commit a1b2 vs working tree
+    ///   pvc diff a1b2 c3d4       commit vs commit (branches and HEAD~2 work too)
+    ///   pvc diff --remote        local vs remote (changes nothing locally)
+    #[command(verbatim_doc_comment)]
+    Diff {
+        /// Base revision (default: last commit)
+        from: Option<String>,
+        /// Target revision (default: working tree)
+        to: Option<String>,
+        /// Compare with the remote's version
+        #[arg(long)]
+        remote: bool,
+        /// Only show insertions/deletions per file
+        #[arg(long)]
+        stat: bool,
+        /// Limit to these files/directories
+        #[arg(last = true)]
+        paths: Vec<String>,
+    },
+    /// Show commit history
+    Log,
+    /// Merge a branch/commit into the current branch (or --abort an unfinished merge)
+    Merge {
+        target: Option<String>,
+        #[arg(long)]
+        abort: bool,
+    },
+    /// Switch branch (creating it if needed)
+    Switch { branch: String },
+    /// Manage access keys
+    Key {
+        #[command(subcommand)]
+        cmd: KeyCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum KeyCmd {
+    /// List keys
+    List,
+    /// Create a new key (--ro = pull only)
+    Add {
+        #[arg(long)]
+        ro: bool,
+    },
+    /// Revoke a key (by the first 8 characters of its token)
+    Revoke { prefix: String },
+}
+
+#[derive(Serialize, Deserialize)]
+struct Remote {
+    key: String,
+    addr: Option<SocketAddr>,
+}
+
+#[tokio::main]
+async fn main() {
+    // don't panic when the pipe closes early (`pvc diff | head`)
+    #[cfg(unix)]
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+    if let Err(e) = run().await {
+        eprintln!("error: {e:#}");
+        std::process::exit(1);
+    }
+}
+
+async fn run() -> Result<()> {
+    let cli = Cli::parse();
+    match cli.cmd {
+        Cmd::Init => {
+            let repo = Repo::init(&std::env::current_dir()?)?;
+            let key = add_key(&repo, false)?;
+            println!("Repository created. Read-write KEY for other machines to connect:\n\n  {key}\n");
+            println!("Next: `pvc commit -m \"init\"`, then `pvc serve`");
+        }
+        Cmd::Serve { port } => net::serve(Repo::find()?, port).await?,
+        Cmd::Connect { key, addr } => {
+            let k = net::decode_key(&key)?;
+            // verify connection + key first, only then create the repo
+            let c = net::Client::connect(&k, addr).await?;
+            let existing = Repo::find().ok();
+            let branch = match &existing { Some(r) => r.head_branch()?, None => "main".into() };
+            let main_ref = c.get_ref(&branch).await?;
+            c.close().await;
+            let repo = match existing {
+                Some(r) => r,
+                None => Repo::init(&std::env::current_dir()?)?,
+            };
+            store::write_private(&repo.dir().join("remote.json"), &serde_json::to_vec(&Remote { key, addr })?)?;
+            println!("Connected to node {}.", k.id.fmt_short());
+            match main_ref {
+                Some(h) => println!("Remote has branch {} @ {}. Run `pvc pull`.", repo.head_branch()?, &h[..12]),
+                None => println!("Remote has no commits yet."),
+            }
+        }
+        Cmd::Pull { branch } => {
+            let repo = Repo::find()?;
+            repo.ensure_not_merging()?;
+            let head = repo.head_branch()?;
+            let branch = branch.unwrap_or(head.clone());
+            store::valid_branch(&branch)?;
+            if branch == head && !repo.is_clean()? {
+                bail!("you have uncommitted changes — run `pvc commit -m ...` first");
+            }
+            let c = client(&repo).await?;
+            let r = c.get_ref(&branch).await?.ok_or_else(|| anyhow!("remote has no branch {branch}"))?;
+            let l = repo.get_ref(&branch)?;
+            if l.as_deref() == Some(r.as_str()) {
+                println!("Already up to date.");
+                c.close().await;
+                return Ok(());
+            }
+            c.fetch(&repo, &r, l.as_deref()).await?;
+            c.close().await;
+            if branch == head {
+                // fast-forward, or three-way merge if both sides changed
+                let label = format!("remote/{branch}");
+                merge::print(&merge::merge_into_head(&repo, &r, &label)?, &label);
+            } else {
+                if let Some(l) = &l
+                    && !repo.is_ancestor(l, &r)? {
+                        bail!("{branch} has diverged — run `pvc switch {branch}`, then pull to merge");
+                    }
+                repo.set_ref(&branch, &r)?;
+                println!("Pull {branch} -> {}", &r[..12]);
+            }
+        }
+        Cmd::Push { branch } => {
+            let repo = Repo::find()?;
+            repo.ensure_not_merging()?;
+            let branch = branch.unwrap_or(repo.head_branch()?);
+            let l = repo.get_ref(&branch)?.ok_or_else(|| anyhow!("no commits on {branch} yet"))?;
+            let c = client(&repo).await?;
+            let r = c.get_ref(&branch).await?;
+            if r.as_deref() == Some(l.as_str()) {
+                println!("Remote is already up to date.");
+            } else {
+                if let Some(r) = &r
+                    && (!repo.has(r) || !repo.is_ancestor(r, &l)?) {
+                        bail!("remote has newer commits — run `pvc pull` (merges automatically), then push again");
+                    }
+                c.push(&repo, &branch, r, &l).await?;
+                println!("Push {branch} -> {}", &l[..12]);
+            }
+            c.close().await;
+        }
+        Cmd::Commit { message } => {
+            let repo = Repo::find()?;
+            match repo.commit(&message)? {
+                Some(h) => println!("[{}] {}", &h[..12], message),
+                None => println!("Nothing to commit."),
+            }
+        }
+        Cmd::Status => {
+            let repo = Repo::find()?;
+            let (a, m, d) = repo.status()?;
+            println!("branch: {}", repo.head_branch()?);
+            if let Some(m) = repo.merge_state()? {
+                println!("MERGING {} — conflicts: {}", m.label, m.conflicts.join(", "));
+                println!("  when resolved: `pvc commit -m ...`   to cancel: `pvc merge --abort`");
+            }
+            for p in &a {
+                println!("  + {p}");
+            }
+            for p in &m {
+                println!("  ~ {p}");
+            }
+            for p in &d {
+                println!("  - {p}");
+            }
+            if a.is_empty() && m.is_empty() && d.is_empty() {
+                println!("  clean, nothing changed");
+            }
+        }
+        Cmd::Diff { from, to, remote, stat, paths } => {
+            use diff::Side;
+            let repo = Repo::find()?;
+            let head = repo.get_ref(&repo.head_branch()?)?;
+            let (old, new) = if remote {
+                let branch = from.unwrap_or(repo.head_branch()?);
+                let c = client(&repo).await?;
+                let r = c.get_ref(&branch).await?.ok_or_else(|| anyhow!("remote has no branch {branch}"))?;
+                let l = repo.get_ref(&branch)?;
+                c.fetch(&repo, &r, l.as_deref()).await?; // only downloads objects; branches and files are untouched
+                c.close().await;
+                println!("local {} → remote {}\n", l.as_deref().map(|h| &h[..12]).unwrap_or("(empty)"), &r[..12]);
+                (Side::Commit(repo.tree_of(&l)?), Side::Commit(repo.tree_of(&Some(r))?))
+            } else {
+                match (from, to) {
+                    (None, _) => (Side::Commit(repo.tree_of(&head)?), Side::Work(repo.scan(false)?)),
+                    (Some(a), None) => (Side::Commit(repo.tree_of(&Some(repo.resolve(&a)?))?), Side::Work(repo.scan(false)?)),
+                    (Some(a), Some(b)) => (
+                        Side::Commit(repo.tree_of(&Some(repo.resolve(&a)?))?),
+                        Side::Commit(repo.tree_of(&Some(repo.resolve(&b)?))?),
+                    ),
+                }
+            };
+            diff::run(&repo, &old, &new, stat, &paths)?;
+        }
+        Cmd::Log => {
+            let repo = Repo::find()?;
+            if let Some(h) = repo.get_ref(&repo.head_branch()?)? {
+                let mut cs = vec![];
+                for c in repo.history(&h, None)? {
+                    let cm = repo.read_commit(&c)?;
+                    cs.push((c, cm));
+                }
+                cs.sort_by_key(|c| std::cmp::Reverse(c.1.time));
+                for (c, cm) in cs {
+                    let t = jiff::Timestamp::from_second(cm.time as i64)
+                        .map(|ts| ts.to_zoned_datetime(jiff::tz::TimeZone::system()).strftime("%Y-%m-%d %H:%M").to_string())
+                        .unwrap_or_default();
+                    let mark = if cm.merge.is_some() { " [merge]" } else { "" };
+                    println!("{}  {}  {}{}", &c[..12], t, store::clean(&cm.message), mark);
+                }
+            }
+        }
+        Cmd::Merge { target, abort } => {
+            let repo = Repo::find()?;
+            if abort {
+                merge::abort(&repo)?;
+                println!("Merge aborted; working directory restored.");
+            } else {
+                let t = target.ok_or_else(|| anyhow!("missing branch name: `pvc merge <branch>`"))?;
+                repo.ensure_not_merging()?;
+                if !repo.is_clean()? {
+                    bail!("you have uncommitted changes — commit before merging");
+                }
+                let h = repo.resolve(&t)?;
+                merge::print(&merge::merge_into_head(&repo, &h, &t)?, &t);
+            }
+        }
+        Cmd::Switch { branch } => {
+            let repo = Repo::find()?;
+            repo.ensure_not_merging()?;
+            store::valid_branch(&branch)?;
+            if !repo.is_clean()? {
+                bail!("you have uncommitted changes");
+            }
+            let cur = repo.get_ref(&repo.head_branch()?)?;
+            match repo.get_ref(&branch)? {
+                Some(t) => repo.checkout(&repo.tree_of(&cur)?, &repo.tree_of(&Some(t))?)?,
+                None => {
+                    if let Some(c) = &cur {
+                        repo.set_ref(&branch, c)?;
+                    }
+                }
+            }
+            repo.set_head_branch(&branch)?;
+            println!("Switched to branch {branch}");
+        }
+        Cmd::Key { cmd } => {
+            let repo = Repo::find()?;
+            match cmd {
+                KeyCmd::List => {
+                    let id = repo.secret_key()?.public();
+                    for t in repo.tokens()? {
+                        println!("[{}] {}  {}", t.role, &t.token[..8], net::encode_key(&id, &t.token)?);
+                    }
+                }
+                KeyCmd::Add { ro } => println!("{}", add_key(&repo, ro)?),
+                KeyCmd::Revoke { prefix } => {
+                    let mut t = repo.tokens()?;
+                    let n = t.len();
+                    t.retain(|x| !x.token.starts_with(&prefix));
+                    repo.save_tokens(&t)?;
+                    println!("Revoked {} key(s)", n - t.len());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn add_key(repo: &Repo, ro: bool) -> Result<String> {
+    let token = net::new_token();
+    let mut t = repo.tokens()?;
+    t.push(Token { token: token.clone(), role: if ro { "ro".into() } else { "rw".into() } });
+    repo.save_tokens(&t)?;
+    net::encode_key(&repo.secret_key()?.public(), &token)
+}
+
+async fn client(repo: &Repo) -> Result<net::Client> {
+    let r: Remote = serde_json::from_slice(
+        &std::fs::read(repo.dir().join("remote.json")).context("not connected — run `pvc connect --key=...`")?,
+    )?;
+    net::Client::connect(&net::decode_key(&r.key)?, r.addr).await
+}

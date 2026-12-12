@@ -1,0 +1,27 @@
+[package]
+name = "pvc"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+license = "MIT"
+repository = "https://github.com/java1001/pvc"
+description = "Peer version control: self-hosted source sync between your machines with a single key — no Git, SSH or VPN"
+readme = "README.md"
+keywords = ["vcs", "p2p", "sync", "quic", "cli"]
+categories = ["command-line-utilities", "development-tools"]
+
+[dependencies]
+anyhow = "1.0.105"
+blake3 = "1.8.9"
+clap = { version = "4.6.10", features = ["derive", "env"] }
+data-encoding = "2.11.1"
+ignore = "0.4.35"
+iroh = "1.7.0"
+jiff = "1.1.1"
+libc = "0.2.191"
+postcard = { version = "1.2.0", default-features = false, features = ["use-std"] }
+rand = "0.10.5"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+similar = "3.2.1"
+tokio = { version = "1.54.2", features = ["full"] }
