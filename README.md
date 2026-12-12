@@ -191,6 +191,38 @@ journalctl -u pvc-myapp -f           # see pushes as they arrive
 
 Files matched by `.gitignore` or `.pvcignore` are not tracked — see [Ignoring files](#ignoring-files).
 
+## Branches
+
+Work on a feature without touching the code running on the server:
+
+```bash
+pvc switch feature-login        # create a branch from the current commit and switch to it
+# ...edit code...
+pvc commit -m "add login"
+pvc push feature-login          # send the branch to the server
+```
+
+The server's working directory stays on `main`: pushing another branch only stores it, so the running app doesn't change.
+
+On another machine:
+
+```bash
+pvc pull feature-login
+pvc switch feature-login
+```
+
+When the feature is done, merge it into `main` and deploy:
+
+```bash
+pvc switch main
+pvc merge feature-login
+pvc push                        # now the files on the server change
+```
+
+- `pvc switch` needs a clean working directory: commit first.
+- Branch names may contain letters, digits, `-`, `_` and `.` (no `/`): use `feature-login`, not `feature/login`.
+- `pvc status` shows the current branch on its first line.
+
 ## Merging
 
 When both machines changed the same branch, `pvc pull` does a three-way merge:

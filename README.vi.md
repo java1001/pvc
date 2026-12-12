@@ -144,6 +144,38 @@ journalctl -u pvc-myapp -f           # xem các lần push đến
 | `pvc merge <branch>` / `--abort` | Merge branch / hủy merge dở |
 | `pvc key add [--ro]` / `list` / `revoke <prefix>` | Quản lý key (`--ro` = chỉ được pull) |
 
+## Branch
+
+Làm tính năng mới mà không ảnh hưởng tới code đang chạy trên server:
+
+```bash
+pvc switch feature-login        # tạo branch từ commit hiện tại và chuyển sang
+# ...sửa code...
+pvc commit -m "add login"
+pvc push feature-login          # đẩy branch lên server
+```
+
+Thư mục code trên server vẫn ở `main`: push một branch khác chỉ lưu branch đó lại, app đang chạy không bị thay đổi.
+
+Trên máy khác:
+
+```bash
+pvc pull feature-login
+pvc switch feature-login
+```
+
+Xong tính năng thì gộp vào `main` rồi deploy:
+
+```bash
+pvc switch main
+pvc merge feature-login
+pvc push                        # lúc này file trên server mới thay đổi
+```
+
+- `pvc switch` yêu cầu không có thay đổi chưa commit, nên commit trước khi chuyển branch.
+- Tên branch chỉ dùng chữ, số và `-`, `_`, `.` (không dùng `/`): đặt `feature-login`, không đặt `feature/login`.
+- `pvc status` hiển thị branch hiện tại ở dòng đầu tiên.
+
 ## Merge
 
 - Hai bên sửa khác chỗ: tự gộp, sau đó `pvc push`.
