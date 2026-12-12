@@ -25,6 +25,10 @@ enum Req {
     /// Objects in dependency order (delta bases first), sealed with `pack::seal`
     Upload { z: Vec<u8> },
     Push { branch: String, old: Option<String>, new: String },
+    // --- added in 0.6 (new variants go at the end so older peers keep working) ---
+    ListTags,
+    /// Create a tag on the server; tags are immutable there
+    PushTag { name: String, commit: String },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -35,6 +39,8 @@ enum Resp {
     /// `z` = sealed batch of objects; `count` = how many plan items it covers
     Pack { z: Vec<u8>, count: u64, done: bool },
     Ok,
+    // --- added in 0.6 ---
+    Tags(Vec<(String, String)>),
 }
 
 fn check_hashes(v: &[String]) -> Result<()> {
@@ -174,7 +180,7 @@ fn now_secs() -> u64 {
 }
 
 async fn handle(repo: &Repo, key: &Token, peer: &EndpointId, req: Req, push_lock: &Mutex<()>) -> Result<Resp> {
-    let need_rw = matches!(req, Req::Upload { .. } | Req::Push { .. });
+    let need_rw = matches!(req, Req::Upload { .. } | Req::Push { .. } | Req::PushTag { .. });
     if need_rw && key.role != "rw" {
         eprintln!("refused write from read-only {} (node {})", key_label(key), peer.fmt_short());
         bail!("this key is read-only (pull only)");
@@ -213,6 +219,35 @@ async fn handle(repo: &Repo, key: &Token, peer: &EndpointId, req: Req, push_lock
             for o in &pack::open(&z, MAX_MSG as u64)? {
                 pack::apply(repo, o)?;
             }
+            Resp::Ok
+        }
+        Req::ListTags => Resp::Tags(repo.tags()?),
+        Req::PushTag { name, commit } => {
+            let _g = push_lock.lock().await;
+            valid_branch(&name)?;
+            if !valid_hash(&commit) || !repo.has(&commit) {
+                bail!("unknown commit for tag {name} — upload it first");
+            }
+            repo.verify_complete(&repo.reachable(&commit, &HashSet::new())?)?;
+            match repo.get_tag(&name)? {
+                Some(h) if h == commit => return Ok(Resp::Ok),
+                Some(h) => bail!("tag {name} already exists here at {} (tags can't be moved)", &h[..12]),
+                None => {}
+            }
+            repo.set_tag(&name, &commit)?;
+            let rec = crate::store::PushRecord {
+                time: now_secs(),
+                key: key_label(key),
+                node: peer.to_string(),
+                branch: format!("tag {name}"),
+                old: None,
+                new: commit.clone(),
+                commits: 0,
+            };
+            if let Err(e) = repo.append_pushlog(&rec) {
+                eprintln!("warning: could not write pushlog: {e}");
+            }
+            println!("tag by {} (node {}): {name} -> {}", rec.key, peer.fmt_short(), &commit[..12]);
             Resp::Ok
         }
         Req::Push { branch, old, new } => {
@@ -349,7 +384,14 @@ impl Client {
             Some(o) => repo.history(o, None)?.into_iter().collect(),
             None => HashSet::new(),
         };
-        let plan = pack::plan(repo, new, &haves)?;
+        self.upload(repo, new, &haves).await?;
+        self.call(Req::Push { branch: branch.into(), old, new: new.into() }).await?;
+        Ok(())
+    }
+
+    /// Upload whatever the server lacks for commit `new`, assuming it has `haves`
+    async fn upload(&self, repo: &Repo, new: &str, haves: &HashSet<String>) -> Result<()> {
+        let plan = pack::plan(repo, new, haves)?;
         let hashes: Vec<String> = plan.iter().map(|i| i.hash.clone()).collect();
         let Resp::Hashes(missing) = self.call(Req::Missing { hashes }).await? else { bail!("unexpected response") };
         let missing: HashSet<String> = missing.into_iter().collect();
@@ -367,7 +409,22 @@ impl Client {
         if !batch.is_empty() {
             self.call(Req::Upload { z: pack::seal(&batch)? }).await?;
         }
-        self.call(Req::Push { branch: branch.into(), old, new: new.into() }).await?;
+        Ok(())
+    }
+
+    pub async fn list_tags(&self) -> Result<Vec<(String, String)>> {
+        match self.call(Req::ListTags).await {
+            Ok(Resp::Tags(t)) => Ok(t.into_iter().filter(|(n, h)| valid_branch(n).is_ok() && valid_hash(h)).collect()),
+            Ok(_) => bail!("unexpected response"),
+            Err(e) if e.to_string().contains("malformed request") => bail!("the remote runs an older pvc without tag support — update it"),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Send a tag (and any objects the server lacks). `haves`: commits the server is known to have.
+    pub async fn push_tag(&self, repo: &Repo, name: &str, commit: &str, haves: &HashSet<String>) -> Result<()> {
+        self.upload(repo, commit, haves).await?;
+        self.call(Req::PushTag { name: name.into(), commit: commit.into() }).await?;
         Ok(())
     }
 
@@ -456,6 +513,7 @@ mod attack_tests {
     #[tokio::test]
     async fn garbage_and_truncated_requests_do_not_crash_server() {
         let e = setup("garbage").await;
+        let before = head(&e).await;
         let mut seed = 1u64;
         for i in 0..200 {
             let len = (i * 37) % 600;
@@ -467,14 +525,17 @@ mod attack_tests {
                     seed as u8
                 })
                 .collect();
-            assert!(is_err(&raw(&e.conn, &e.rw, &junk).await));
+            // junk is either rejected, or happens to decode as a harmless read-only request
+            let r = raw(&e.conn, &e.rw, &junk).await;
+            assert!(is_err(&r) || matches!(r, Resp::Tags(_) | Resp::Ref(_) | Resp::Hashes(_) | Resp::Pack { .. }), "junk {i} caused a write");
         }
         // huge length prefix (Upload with a Vec of length 2^63)
         let mut huge = vec![4u8];
         huge.extend([0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f]);
         assert!(is_err(&raw(&e.conn, &e.rw, &huge).await));
-        // the server is still alive
-        assert!(matches!(call(&e.conn, &e.rw, Req::GetRef { branch: "main".into() }).await, Resp::Ref(Some(_))));
+        // the server is still alive, and nothing changed
+        assert_eq!(head(&e).await, before);
+        assert!(matches!(call(&e.conn, &e.rw, Req::ListTags).await, Resp::Tags(ref t) if t.is_empty()));
         let _ = std::fs::remove_dir_all(&e.dir);
     }
 
@@ -631,6 +692,32 @@ mod attack_tests {
         assert_eq!(log[0].key, "tester-rw");
         assert_eq!(log[0].node, e._client.id().to_string());
         assert_eq!((log[0].old.as_deref(), log[0].new.as_str(), log[0].commits), (Some(before.as_str()), hash(&c).as_str(), 1));
+        let _ = std::fs::remove_dir_all(&e.dir);
+    }
+
+    #[tokio::test]
+    async fn tags_sync_rules() {
+        let e = setup("tags").await;
+        let h = head(&e).await;
+        // list empty, ro can list but not create
+        assert!(matches!(call(&e.conn, &e.ro, Req::ListTags).await, Resp::Tags(ref t) if t.is_empty()));
+        assert!(is_err(&call(&e.conn, &e.ro, Req::PushTag { name: "v1".into(), commit: h.clone() }).await));
+        // rw creates; same again is a no-op; moving it is refused
+        assert!(matches!(call(&e.conn, &e.rw, Req::PushTag { name: "v1".into(), commit: h.clone() }).await, Resp::Ok));
+        assert!(matches!(call(&e.conn, &e.rw, Req::PushTag { name: "v1".into(), commit: h.clone() }).await, Resp::Ok));
+        let (fh, f) = full(b"z");
+        let t = tree_obj(vec![("z.txt", KIND_FILE, &fh)]);
+        let c = commit_obj(Some(h.clone()), &hash(&t));
+        call(&e.conn, &e.rw, Req::Upload { z: pack::seal(&vec![f, full(&t).1, full(&c).1]).unwrap() }).await;
+        assert!(is_err(&call(&e.conn, &e.rw, Req::PushTag { name: "v1".into(), commit: hash(&c) }).await));
+        // unknown commit, bad names
+        assert!(is_err(&call(&e.conn, &e.rw, Req::PushTag { name: "v2".into(), commit: hash(b"nope") }).await));
+        for bad in ["../x", "a/b", ".hidden", ""] {
+            assert!(is_err(&call(&e.conn, &e.rw, Req::PushTag { name: bad.into(), commit: h.clone() }).await), "{bad}");
+        }
+        assert!(matches!(call(&e.conn, &e.rw, Req::ListTags).await, Resp::Tags(ref t) if t == &vec![("v1".to_string(), h.clone())]));
+        let log = Repo { root: e.dir.clone() }.pushlog().unwrap();
+        assert_eq!(log.iter().filter(|r| r.branch == "tag v1").count(), 1);
         let _ = std::fs::remove_dir_all(&e.dir);
     }
 

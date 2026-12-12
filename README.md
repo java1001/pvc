@@ -183,6 +183,10 @@ journalctl -u pvc-myapp -f           # see pushes as they arrive
 | `pvc diff --remote` | Your branch vs the remote's, without changing anything locally |
 | `pvc diff ... --stat` / `-- path/` | Summary only / limit to files or folders |
 | `pvc switch <branch>` | Switch to a branch, creating it if needed |
+| `pvc tag [name [commit]]` / `pvc tag -d name` | List / create / delete tags |
+| `pvc push --tags` / `pvc pull --tags` | Send / fetch tags |
+| `pvc stash [-m msg]` | Put uncommitted changes aside |
+| `pvc stash list` / `pop [N]` / `apply [N]` / `drop [N]` | Manage stashes |
 | `pvc merge <branch>` | Merge another branch into the current one |
 | `pvc merge --abort` | Cancel an in-progress merge (or revert) |
 | `pvc revert <commit>` | Undo one commit, as a new commit |
@@ -276,6 +280,35 @@ When both machines changed the same branch, `pvc pull` does a three-way merge:
 
 While a merge is in progress, `push`, `pull` and `switch` are blocked, and `commit` refuses files that still contain conflict markers.
 
+## Tags
+
+Name a version so you can find it, compare against it, or roll back to it later:
+
+```bash
+pvc tag v1.0                     # tag the current commit
+pvc tag v0.9 a1b2c3              # tag an earlier commit
+pvc tag                          # list tags
+pvc push --tags                  # send your tags to the server
+pvc pull --tags                  # get the server's tags
+pvc diff v1.0 HEAD --stat        # tags work wherever a commit is expected
+pvc revert --to v1.0 && pvc push # roll the server back to v1.0
+```
+
+Tags are immutable on the server: pushing a tag that already exists there at a different commit is refused. `pvc tag -d <name>` deletes a tag locally only. Tag pushes appear in `pvc pushlog`.
+
+## Stash
+
+Put unfinished work aside, for example to make a quick hotfix, then bring it back:
+
+```bash
+pvc stash -m "half-done feature"   # files go back to the last commit
+# ...fix, commit, push...
+pvc stash list
+pvc stash pop                      # bring the changes back (merged onto the new HEAD)
+```
+
+`pvc stash apply [N]` re-applies without removing, `pvc stash drop [N]` deletes. If popping conflicts with newer commits you get conflict markers, and the stash is kept until you `pvc stash drop` it. Stashes stay on your machine and are never pushed.
+
 ## Undoing changes
 
 `pvc revert` never rewrites history: it always makes a **new commit**, so `pvc push` is a normal fast-forward and rolling back a deployed server is safe.
@@ -334,7 +367,7 @@ Summary (details in [SECURITY.md](SECURITY.md)):
 
 - No cross-file delta compression yet (only file-vs-its-previous-version and whole-batch compression), so repos full of near-duplicate files are larger than with Git.
 - Objects are stored one file each (no packfiles), and objects larger than 200 MB are refused, so pvc is not suited to large binary assets.
-- No history rewriting, tags, or partial clones.
+- No history rewriting or partial clones.
 - Tested on Linux and macOS. Windows is untested.
 - 0.2 changed the storage format. Repositories created by 0.1 must be re-created.
 

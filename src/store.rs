@@ -619,6 +619,43 @@ impl Repo {
     }
 
     // ---------- history ----------
+    // ---------- tags ----------
+    fn tag_path(&self, name: &str) -> Result<PathBuf> {
+        valid_branch(name)?;
+        Ok(self.dir().join("tags").join(name))
+    }
+    pub fn get_tag(&self, name: &str) -> Result<Option<String>> {
+        match fs::read_to_string(self.tag_path(name)?) {
+            Ok(s) if valid_hash(s.trim()) => Ok(Some(s.trim().to_string())),
+            _ => Ok(None),
+        }
+    }
+    pub fn set_tag(&self, name: &str, h: &str) -> Result<()> {
+        if !valid_hash(h) {
+            bail!("invalid hash");
+        }
+        let p = self.tag_path(name)?;
+        fs::create_dir_all(p.parent().unwrap())?;
+        Ok(fs::write(p, h)?)
+    }
+    pub fn delete_tag(&self, name: &str) -> Result<bool> {
+        Ok(fs::remove_file(self.tag_path(name)?).is_ok())
+    }
+    /// All tags, sorted by name
+    pub fn tags(&self) -> Result<Vec<(String, String)>> {
+        let mut out = Vec::new();
+        if let Ok(rd) = fs::read_dir(self.dir().join("tags")) {
+            for e in rd.flatten() {
+                let n = e.file_name().to_string_lossy().to_string();
+                if let Ok(Some(h)) = self.get_tag(&n) {
+                    out.push((n, h));
+                }
+            }
+        }
+        out.sort();
+        Ok(out)
+    }
+
     /// Commits reachable from `head` (following both parents), skipping those in `stop`. BFS order, newest first
     pub fn reachable(&self, head: &str, stop: &HashSet<String>) -> Result<Vec<String>> {
         let mut out = vec![];
@@ -671,7 +708,7 @@ impl Repo {
         Ok(out)
     }
 
-    /// Resolve a revision: HEAD, a branch name, or a hash prefix (4+ chars), with optional ~N (N commits back)
+    /// Resolve a revision: HEAD, a branch or tag name, or a hash prefix (4+ chars), with optional ~N (N commits back)
     pub fn resolve(&self, spec: &str) -> Result<String> {
         let (base, back) = match spec.split_once('~') {
             Some((b, n)) => (b, if n.is_empty() { 1 } else { n.parse::<usize>().map_err(|_| anyhow!("invalid revision syntax: {spec}"))? }),
@@ -680,6 +717,8 @@ impl Repo {
         let mut h = if base == "HEAD" || base.is_empty() {
             self.get_ref(&self.head_branch()?)?.ok_or_else(|| anyhow!("no commits yet"))?
         } else if let Some(h) = valid_branch(base).ok().and_then(|_| self.get_ref(base).ok().flatten()) {
+            h
+        } else if let Some(h) = valid_branch(base).ok().and_then(|_| self.get_tag(base).ok().flatten()) {
             h
         } else {
             if base.len() < 4 {
@@ -1531,6 +1570,24 @@ mod security_tests {
         assert!(r.commit_paths("x", &[d.join("nope.txt").to_string_lossy().to_string()]).is_err());
         assert!(r.commit_paths("x", &["/etc/passwd".to_string()]).is_err());
         assert!(r.commit_paths("x", &[d.join("a.txt").to_string_lossy().to_string()]).unwrap().is_none());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn tags_resolve_and_validate() {
+        let d = tmp("tags");
+        fs::write(d.join("a"), "1").unwrap();
+        let r = Repo::init(&d).unwrap();
+        let c1 = r.commit("c1").unwrap().unwrap();
+        fs::write(d.join("a"), "2").unwrap();
+        r.commit("c2").unwrap().unwrap();
+        r.set_tag("v1.0", &c1).unwrap();
+        assert_eq!(r.resolve("v1.0").unwrap(), c1);
+        assert_eq!(r.tags().unwrap(), vec![("v1.0".to_string(), c1.clone())]);
+        assert!(r.set_tag("../evil", &c1).is_err());
+        assert!(r.set_tag("v2", "not-a-hash").is_err());
+        assert!(r.delete_tag("v1.0").unwrap());
+        assert!(r.resolve("v1.0").is_err());
         fs::remove_dir_all(&d).unwrap();
     }
 

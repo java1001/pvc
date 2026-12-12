@@ -2,6 +2,7 @@ mod diff;
 mod merge;
 mod net;
 mod pack;
+mod stash;
 mod store;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -37,9 +38,19 @@ enum Cmd {
         addr: Option<SocketAddr>,
     },
     /// Fetch and update from the remote (merges if both sides changed)
-    Pull { branch: Option<String> },
+    Pull {
+        branch: Option<String>,
+        /// Fetch the remote's tags instead
+        #[arg(long)]
+        tags: bool,
+    },
     /// Send your commits to the remote
-    Push { branch: Option<String> },
+    Push {
+        branch: Option<String>,
+        /// Send your tags instead
+        #[arg(long)]
+        tags: bool,
+    },
     /// Record changes: everything, or only the given files/directories
     ///
     ///   pvc commit -m "msg"                 everything that changed
@@ -100,6 +111,35 @@ enum Cmd {
         #[arg(short, long)]
         message: Option<String>,
     },
+    /// List, create or delete tags (named versions)
+    ///
+    ///   pvc tag                 list tags
+    ///   pvc tag v1.0            tag the current commit
+    ///   pvc tag v1.0 a1b2c3     tag a specific commit
+    ///   pvc tag -d v1.0         delete a local tag
+    #[command(verbatim_doc_comment)]
+    Tag {
+        name: Option<String>,
+        /// Commit to tag (default: HEAD)
+        commit: Option<String>,
+        /// Delete the tag (locally)
+        #[arg(short, long)]
+        delete: bool,
+    },
+    /// Put uncommitted changes aside, and bring them back later
+    ///
+    ///   pvc stash [-m msg]      save changes, restore files to the last commit
+    ///   pvc stash list
+    ///   pvc stash pop [N]       re-apply stash N (default 0) and remove it
+    ///   pvc stash apply [N]     re-apply but keep it
+    ///   pvc stash drop [N]      delete it
+    #[command(verbatim_doc_comment)]
+    Stash {
+        #[command(subcommand)]
+        cmd: Option<StashCmd>,
+        #[arg(short, long)]
+        message: Option<String>,
+    },
     /// Switch branch (creating it if needed)
     Switch { branch: String },
     /// Show who pushed what to this machine (newest first)
@@ -113,6 +153,18 @@ enum Cmd {
         #[command(subcommand)]
         cmd: KeyCmd,
     },
+}
+
+#[derive(Subcommand)]
+enum StashCmd {
+    /// List stashes, newest first
+    List,
+    /// Re-apply a stash and remove it (kept if there are conflicts)
+    Pop { n: Option<usize> },
+    /// Re-apply a stash and keep it
+    Apply { n: Option<usize> },
+    /// Delete a stash
+    Drop { n: Option<usize> },
 }
 
 #[derive(Subcommand)]
@@ -179,7 +231,27 @@ async fn run() -> Result<()> {
                 None => println!("Remote has no commits yet."),
             }
         }
-        Cmd::Pull { branch } => {
+        Cmd::Pull { tags: true, .. } => {
+            let repo = Repo::find()?;
+            let c = client(&repo).await?;
+            let remote = c.list_tags().await?;
+            let (mut added, mut same) = (0, 0);
+            for (name, h) in &remote {
+                match repo.get_tag(name)? {
+                    Some(l) if &l == h => same += 1,
+                    Some(l) => eprintln!("warning: tag {name} differs (local {} / remote {}), kept local", &l[..12], &h[..12]),
+                    None => {
+                        c.fetch(&repo, h).await?;
+                        repo.set_tag(name, h)?;
+                        println!("new tag {name} -> {}", &h[..12]);
+                        added += 1;
+                    }
+                }
+            }
+            c.close().await;
+            println!("{added} new tag(s), {same} already up to date");
+        }
+        Cmd::Pull { branch, .. } => {
             let repo = Repo::find()?;
             repo.ensure_not_merging()?;
             let head = repo.head_branch()?;
@@ -208,7 +280,39 @@ async fn run() -> Result<()> {
                 println!("Pull {branch} -> {}", &r[..12]);
             }
         }
-        Cmd::Push { branch } => {
+        Cmd::Push { tags: true, .. } => {
+            let repo = Repo::find()?;
+            let local = repo.tags()?;
+            if local.is_empty() {
+                println!("No local tags. Create one with `pvc tag <name>`.");
+                return Ok(());
+            }
+            let c = client(&repo).await?;
+            let remote: std::collections::HashMap<String, String> = c.list_tags().await?.into_iter().collect();
+            // objects the server certainly has: the history of its current branch, if we know it
+            let mut haves = std::collections::HashSet::new();
+            if let Some(r) = c.get_ref(&repo.head_branch()?).await?
+                && repo.has(&r)
+            {
+                haves.extend(repo.history(&r, None)?);
+            }
+            let mut sent = 0;
+            for (name, h) in &local {
+                match remote.get(name) {
+                    Some(r) if r == h => {}
+                    Some(r) => eprintln!("warning: tag {name} already exists on the remote at {} — skipped", &r[..12]),
+                    None => {
+                        c.push_tag(&repo, name, h, &haves).await?;
+                        haves.extend(repo.history(h, None)?);
+                        println!("pushed tag {name} -> {}", &h[..12]);
+                        sent += 1;
+                    }
+                }
+            }
+            c.close().await;
+            println!("{sent} tag(s) pushed");
+        }
+        Cmd::Push { branch, .. } => {
             let repo = Repo::find()?;
             repo.ensure_not_merging()?;
             let branch = branch.unwrap_or(repo.head_branch()?);
@@ -340,6 +444,86 @@ async fn run() -> Result<()> {
                             println!("\nResolve the <<<<<<< sections, then `pvc commit -m \"revert ...\"`, or `pvc merge --abort` to cancel.");
                         }
                     }
+                }
+            }
+        }
+        Cmd::Tag { name, commit, delete } => {
+            let repo = Repo::find()?;
+            match (name, delete) {
+                (None, _) => {
+                    for (n, h) in repo.tags()? {
+                        let msg = repo.read_commit(&h).map(|c| c.message).unwrap_or_default();
+                        println!("{n:<20} {}  {}", &h[..12], store::clean(&msg));
+                    }
+                }
+                (Some(n), true) => {
+                    if !repo.delete_tag(&n)? {
+                        bail!("no tag {n}");
+                    }
+                    println!("Deleted local tag {n} (tags already pushed stay on the remote)");
+                }
+                (Some(n), false) => {
+                    store::valid_branch(&n).map_err(|_| anyhow!("invalid tag name {n:?}: use letters, digits, '-', '_' and '.'"))?;
+                    if let Some(h) = repo.get_tag(&n)? {
+                        bail!("tag {n} already exists at {}", &h[..12]);
+                    }
+                    let target = repo.resolve(commit.as_deref().unwrap_or("HEAD"))?;
+                    repo.set_tag(&n, &target)?;
+                    println!("Tagged {} as {n} — `pvc push --tags` to send it", &target[..12]);
+                }
+            }
+        }
+        Cmd::Stash { cmd, message } => {
+            let repo = Repo::find()?;
+            let report = |cs: &[merge::Conflict], n: usize, kept: bool| {
+                if cs.is_empty() {
+                    return;
+                }
+                println!("Applied stash@{{{n}}} with {} conflict(s):", cs.len());
+                for c in cs {
+                    println!("  ! {}  — {}", store::clean(&c.path), c.reason);
+                }
+                if kept {
+                    println!("Resolve the <<<<<<< sections; the stash was kept (`pvc stash drop {n}` when done).");
+                }
+            };
+            match cmd {
+                None => match stash::save(&repo, message.as_deref())? {
+                    Some(e) => println!("Saved stash@{{0}}: {}\nFiles are back to the last commit. `pvc stash pop` to restore.", store::clean(&e.message)),
+                    None => println!("No local changes to stash."),
+                },
+                Some(StashCmd::List) => {
+                    let l = stash::list(&repo)?;
+                    if l.is_empty() {
+                        println!("No stashes.");
+                    }
+                    for (i, e) in l.iter().enumerate() {
+                        let t = jiff::Timestamp::from_second(e.time as i64)
+                            .map(|ts| ts.to_zoned_datetime(jiff::tz::TimeZone::system()).strftime("%Y-%m-%d %H:%M").to_string())
+                            .unwrap_or_default();
+                        println!("stash@{{{i}}}  {t}  {}", store::clean(&e.message));
+                    }
+                }
+                Some(StashCmd::Pop { n }) => {
+                    let n = n.unwrap_or(0);
+                    let cs = stash::apply(&repo, n, true)?;
+                    if cs.is_empty() {
+                        println!("Restored and dropped stash@{{{n}}}.");
+                    }
+                    report(&cs, n, true);
+                }
+                Some(StashCmd::Apply { n }) => {
+                    let n = n.unwrap_or(0);
+                    let cs = stash::apply(&repo, n, false)?;
+                    if cs.is_empty() {
+                        println!("Applied stash@{{{n}}} (kept).");
+                    }
+                    report(&cs, n, false);
+                }
+                Some(StashCmd::Drop { n }) => {
+                    let n = n.unwrap_or(0);
+                    let e = stash::remove(&repo, n)?;
+                    println!("Dropped stash@{{{n}}}: {}", store::clean(&e.message));
                 }
             }
         }

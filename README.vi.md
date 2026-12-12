@@ -141,6 +141,10 @@ journalctl -u pvc-myapp -f           # xem các lần push đến
 | `pvc diff [A] [B]` | So sánh working tree, commit, branch, `HEAD~N` |
 | `pvc diff --remote` | So sánh với máy kia, không sửa gì local |
 | `pvc switch <branch>` | Đổi branch (tạo mới nếu chưa có) |
+| `pvc tag [tên [commit]]` / `pvc tag -d tên` | Liệt kê / tạo / xóa tag |
+| `pvc push --tags` / `pvc pull --tags` | Đẩy / lấy tag |
+| `pvc stash [-m msg]` | Cất tạm thay đổi chưa commit |
+| `pvc stash list` / `pop [N]` / `apply [N]` / `drop [N]` | Quản lý stash |
 | `pvc merge <branch>` / `--abort` | Merge branch / hủy merge (hoặc revert) dở |
 | `pvc revert <commit>` | Hủy một commit, bằng một commit mới |
 | `pvc revert --to <commit> [paths]` | Đưa toàn bộ file (hoặc chỉ `paths`) về phiên bản cũ, bằng một commit mới |
@@ -212,6 +216,35 @@ pvc push                        # lúc này file trên server mới thay đổi
 - Sửa cùng chỗ: file có dấu `<<<<<<< local / ======= / >>>>>>> remote/main`. Sửa tay rồi `pvc commit`, hoặc `pvc merge --abort` để hủy.
 - Một bên xóa, một bên sửa: giữ bản sửa và báo conflict.
 - File nhị phân bị sửa cả hai bên: giữ bản local và báo conflict.
+
+## Tag
+
+Đặt tên cho một phiên bản để sau này dễ tìm lại, so sánh hoặc rollback:
+
+```bash
+pvc tag v1.0                     # gắn tag cho commit hiện tại
+pvc tag v0.9 a1b2c3              # gắn tag cho một commit cũ
+pvc tag                          # liệt kê các tag
+pvc push --tags                  # đẩy tag lên server
+pvc pull --tags                  # lấy tag từ server về
+pvc diff v1.0 HEAD --stat        # chỗ nào nhận commit thì dùng được tên tag
+pvc revert --to v1.0 && pvc push # rollback server về v1.0
+```
+
+Tag trên server là bất biến: nếu server đã có một tag cùng tên trỏ vào commit khác, lệnh push tag sẽ bị từ chối. `pvc tag -d <tên>` chỉ xóa tag ở local. Mỗi lần push tag đều hiện trong `pvc pushlog`.
+
+## Stash
+
+Cất tạm phần đang làm dở (ví dụ để sửa gấp một lỗi), rồi lấy lại sau:
+
+```bash
+pvc stash -m "half-done feature"   # file trở về đúng commit gần nhất
+# ...sửa lỗi, commit, push...
+pvc stash list
+pvc stash pop                      # lấy lại thay đổi (merge lên HEAD mới)
+```
+
+`pvc stash apply [N]` áp lại mà không xóa stash, `pvc stash drop [N]` xóa stash. Nếu `pop` bị conflict với commit mới, file sẽ có dấu conflict và stash vẫn được giữ cho tới khi anh `pvc stash drop`. Stash chỉ nằm trên máy anh, không bao giờ bị push lên server.
 
 ## Hoàn tác (revert)
 
