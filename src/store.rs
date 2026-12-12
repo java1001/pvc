@@ -154,6 +154,28 @@ pub struct MergeState {
 pub struct Token {
     pub token: String, // hex 32 bytes
     pub role: String,  // "rw" | "ro"
+    /// label shown in server logs and `pvc pushlog` (e.g. the machine or person using it)
+    #[serde(default)]
+    pub name: String,
+}
+
+/// One entry of `.pvc/pushlog` (JSON lines), written by the server for every accepted push
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct PushRecord {
+    pub time: u64,
+    pub key: String,
+    pub node: String,
+    pub branch: String,
+    pub old: Option<String>,
+    pub new: String,
+    pub commits: usize,
+}
+
+pub fn valid_key_name(n: &str) -> Result<()> {
+    if n.is_empty() || n.len() > 64 || !n.bytes().all(|c| c.is_ascii_alphanumeric() || b"._@-".contains(&c)) {
+        bail!("invalid key name {:?}: use 1-64 letters, digits, '.', '_', '@' or '-'", clean(n));
+    }
+    Ok(())
 }
 
 pub struct Repo {
@@ -937,11 +959,35 @@ impl Repo {
         let arr: [u8; 32] = b.try_into().map_err(|_| anyhow!("corrupt node.key"))?;
         Ok(iroh::SecretKey::from_bytes(&arr))
     }
+    /// Stable identity used when this clone connects to others (separate from node.key, which
+    /// is the identity this repo serves under)
+    pub fn client_key(&self) -> Result<iroh::SecretKey> {
+        let p = self.dir().join("client.key");
+        if let Ok(b) = fs::read(&p)
+            && let Ok(arr) = <[u8; 32]>::try_from(b.as_slice())
+        {
+            return Ok(iroh::SecretKey::from_bytes(&arr));
+        }
+        let sk = iroh::SecretKey::generate();
+        write_private(&p, &sk.to_bytes())?;
+        Ok(sk)
+    }
     pub fn tokens(&self) -> Result<Vec<Token>> {
         Ok(serde_json::from_slice(&fs::read(self.dir().join("tokens.json"))?)?)
     }
     pub fn save_tokens(&self, t: &[Token]) -> Result<()> {
         write_private(&self.dir().join("tokens.json"), &serde_json::to_vec_pretty(t)?)
+    }
+
+    pub fn append_pushlog(&self, r: &PushRecord) -> Result<()> {
+        use std::io::Write;
+        let mut f = fs::OpenOptions::new().create(true).append(true).open(self.dir().join("pushlog"))?;
+        writeln!(f, "{}", serde_json::to_string(r)?)?;
+        Ok(())
+    }
+    pub fn pushlog(&self) -> Result<Vec<PushRecord>> {
+        let d = fs::read_to_string(self.dir().join("pushlog")).unwrap_or_default();
+        Ok(d.lines().filter_map(|l| serde_json::from_str(l).ok()).collect())
     }
 
     /// Check that every commit in `commits` is fully present: parents, all trees (canonical,

@@ -37,6 +37,10 @@ Branch names are limited to `[A-Za-z0-9._-]`. Object IDs must be 64 lowercase he
 - **Canonical trees:** entries must be sorted, unique, use known kinds, and contain no empty sub-directories. Names are validated individually (no `/`, `..`, control characters, `.pvc`/`.git` variants).
 - **Deltas:** the base must already be present on the receiver, and the reconstructed object must match its hash.
 
+## Audit log
+
+The server prints every pull and push with the key's name and the client's node ID, and appends accepted pushes to `.pvc/pushlog` (JSON lines). The log identifies the **key**, not a person: anyone holding a leaked key appears under that key's name. The log is a plain file on the server, so anyone with shell access there can edit it.
+
 ## Push rules
 
 - Fast-forward only. The new commit must descend from the server's current branch head, verified on the server.

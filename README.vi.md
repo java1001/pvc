@@ -142,7 +142,35 @@ journalctl -u pvc-myapp -f           # xem các lần push đến
 | `pvc diff --remote` | So sánh với máy kia, không sửa gì local |
 | `pvc switch <branch>` | Đổi branch (tạo mới nếu chưa có) |
 | `pvc merge <branch>` / `--abort` | Merge branch / hủy merge dở |
-| `pvc key add [--ro]` / `list` / `revoke <prefix>` | Quản lý key (`--ro` = chỉ được pull) |
+| `pvc key add [--name N] [--ro]` | Tạo key mới, có thể đặt tên (`--ro` = chỉ được pull) |
+| `pvc key list` / `pvc key revoke <tên>` | Liệt kê / thu hồi key theo tên |
+| `pvc pushlog [-n N]` | Trên server: xem ai đã push gì, mới nhất trước |
+
+## Key và nhật ký push
+
+Mỗi người hoặc mỗi máy nên dùng một key riêng có tên, để biết ai đã push gì và thu hồi một key mà không ảnh hưởng các key khác. Trên server:
+
+```bash
+pvc key add --name laptop-hanh          # đọc + ghi
+pvc key add --name ci-server --ro       # chỉ pull
+pvc key list                            # tên, quyền, đầu token, key
+pvc key revoke laptop-hanh              # có hiệu lực ngay
+```
+
+Key tạo bởi `pvc init` có tên `owner`. Mỗi lần pull và push đều được in ra ở output của server (xem bằng `journalctl -u pvc-myapp -f` nếu chạy dạng service):
+
+```
+push by laptop-hanh (node f5837c9ae9): main fe44dbb9b12d -> 0c670a331310 (1 commit(s))
+```
+
+Các lần push thành công còn được lưu vào `.pvc/pushlog` trên server:
+
+```bash
+pvc pushlog            # 20 lần push gần nhất, mới nhất trước
+pvc pushlog -n 100
+```
+
+Mỗi bản clone ở local có một node ID cố định (`.pvc/client.key`), nên nếu nhiều máy dùng chung một key thì vẫn phân biệt được từng máy. Log ghi lại **key** nào đã push: nếu key bị lộ, log chỉ cho biết tên key, không cho biết người thật đang dùng nó.
 
 ## Branch
 

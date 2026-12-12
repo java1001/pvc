@@ -185,11 +185,43 @@ journalctl -u pvc-myapp -f           # see pushes as they arrive
 | `pvc switch <branch>` | Switch to a branch, creating it if needed |
 | `pvc merge <branch>` | Merge another branch into the current one |
 | `pvc merge --abort` | Cancel an in-progress merge |
-| `pvc key add [--ro]` | Create a new key (`--ro` = pull only) |
-| `pvc key list` | List keys |
-| `pvc key revoke <prefix>` | Revoke a key by the first 8 characters of its token (takes effect immediately) |
+| `pvc key add [--name N] [--ro]` | Create a new key, optionally named (`--ro` = pull only) |
+| `pvc key list` | List keys with their names |
+| `pvc key revoke <name>` | Revoke a key by name, or by the first 8+ characters of its token (takes effect immediately) |
+| `pvc pushlog [-n N]` | On the server: who pushed what, newest first |
 
 Files matched by `.gitignore` or `.pvcignore` are not tracked — see [Ignoring files](#ignoring-files).
+
+## Keys and push log
+
+Give each person or machine its own named key, so you can see who pushed what and revoke one without affecting the others. On the server:
+
+```bash
+pvc key add --name laptop-hanh          # read-write
+pvc key add --name ci-server --ro       # pull only
+pvc key list                            # name, role, token prefix, key
+pvc key revoke laptop-hanh              # takes effect immediately
+```
+
+The key created by `pvc init` is named `owner`. Every pull and push shows up in the server's output (`journalctl -u pvc-myapp -f` when it runs as a service):
+
+```
+push by laptop-hanh (node f5837c9ae9): main fe44dbb9b12d -> 0c670a331310 (1 commit(s))
+```
+
+Accepted pushes are also recorded in `.pvc/pushlog` on the server:
+
+```bash
+pvc pushlog            # last 20 pushes, newest first
+pvc pushlog -n 100
+```
+
+```
+2026-12-12 20:18:57  laptop-hanh    main   2f5f653bf2d1 -> a4a89ef22f2b  1 commit(s)  node f5837c9ae9
+2026-12-12 20:18:57  macbook-minh   main   0c670a331310 -> 2f5f653bf2d1  2 commit(s)  node 074a2b5b03
+```
+
+Each local clone has a stable node ID (`.pvc/client.key`), so if several machines share one key you can still tell them apart. The log records which **key** pushed: if a key leaks, the log shows the key's name, not the real person behind it.
 
 ## Branches
 

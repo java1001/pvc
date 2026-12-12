@@ -126,8 +126,8 @@ async fn accept_loop(ep: Endpoint, repo: Repo) -> Result<()> {
                 if recv.read_exact(&mut tok).await.is_err() {
                     break;
                 }
-                let role = std::str::from_utf8(&tok).ok().and_then(|t| auth(&repo, t));
-                let resp = match role {
+                let who = std::str::from_utf8(&tok).ok().and_then(|t| auth(&repo, t));
+                let resp = match who {
                     None => {
                         let mut f = fails.lock().await;
                         let e = f.entry(peer).or_insert((0, std::time::Instant::now()));
@@ -139,11 +139,11 @@ async fn accept_loop(ep: Endpoint, repo: Repo) -> Result<()> {
                         Resp::Err("invalid key".into())
                     }
                     // Step 2: authenticated, now read the request
-                    Some(role) => {
+                    Some(key) => {
                         fails.lock().await.remove(&peer);
                         match recv.read_to_end(MAX_MSG).await {
                             Ok(buf) => match postcard::from_bytes::<Req>(&buf) {
-                                Ok(req) => handle(&repo, &role, req, &push_lock).await.unwrap_or_else(|e| Resp::Err(e.to_string())),
+                                Ok(req) => handle(&repo, &key, &peer, req, &push_lock).await.unwrap_or_else(|e| Resp::Err(e.to_string())),
                                 Err(_) => Resp::Err("malformed request".into()),
                             },
                             Err(_) => break,
@@ -159,14 +159,24 @@ async fn accept_loop(ep: Endpoint, repo: Repo) -> Result<()> {
     Ok(())
 }
 
-fn auth(repo: &Repo, token: &str) -> Option<String> {
+fn auth(repo: &Repo, token: &str) -> Option<Token> {
     let tokens: Vec<Token> = repo.tokens().ok()?; // re-read every time so revocation takes effect immediately
-    tokens.into_iter().find(|t| ct_eq(&t.token, token)).map(|t| t.role)
+    tokens.into_iter().find(|t| ct_eq(&t.token, token))
 }
 
-async fn handle(repo: &Repo, role: &str, req: Req, push_lock: &Mutex<()>) -> Result<Resp> {
+/// How a key appears in logs
+pub fn key_label(t: &Token) -> String {
+    if t.name.is_empty() { format!("key {}", &t.token[..8]) } else { t.name.clone() }
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+async fn handle(repo: &Repo, key: &Token, peer: &EndpointId, req: Req, push_lock: &Mutex<()>) -> Result<Resp> {
     let need_rw = matches!(req, Req::Upload { .. } | Req::Push { .. });
-    if need_rw && role != "rw" {
+    if need_rw && key.role != "rw" {
+        eprintln!("refused write from read-only {} (node {})", key_label(key), peer.fmt_short());
         bail!("this key is read-only (pull only)");
     }
     Ok(match req {
@@ -175,6 +185,9 @@ async fn handle(repo: &Repo, role: &str, req: Req, push_lock: &Mutex<()>) -> Res
             check_hashes(&haves)?;
             if !repo.has(&want) {
                 bail!("unknown commit {want}");
+            }
+            if skip == 0 {
+                println!("pull by {} (node {}): {}", key_label(key), peer.fmt_short(), &want[..12]);
             }
             let haves: HashSet<String> = haves.into_iter().collect();
             let plan = pack::plan(repo, &want, &haves)?;
@@ -227,7 +240,26 @@ async fn handle(repo: &Repo, role: &str, req: Req, push_lock: &Mutex<()>) -> Res
                 repo.checkout_commit(&old, &new).map_err(|e| anyhow!("receiving machine: {e}"))?;
             }
             repo.set_ref(&branch, &new)?;
-            println!("received push: {branch} -> {}", &new[..12]);
+            let rec = crate::store::PushRecord {
+                time: now_secs(),
+                key: key_label(key),
+                node: peer.to_string(),
+                branch: branch.clone(),
+                old: old.clone(),
+                new: new.clone(),
+                commits: commits.len(),
+            };
+            if let Err(e) = repo.append_pushlog(&rec) {
+                eprintln!("warning: could not write pushlog: {e}");
+            }
+            println!(
+                "push by {} (node {}): {branch} {} -> {} ({} commit(s))",
+                rec.key,
+                peer.fmt_short(),
+                old.as_deref().map(|h| &h[..12]).unwrap_or("(new)"),
+                &new[..12],
+                commits.len()
+            );
             Resp::Ok
         }
     })
@@ -241,8 +273,14 @@ pub struct Client {
 }
 
 impl Client {
-    pub async fn connect(key: &Key, addr: Option<SocketAddr>) -> Result<Client> {
-        let ep = Endpoint::bind(presets::N0).await?;
+    /// `identity`: this clone's stable client key, so the server's logs show the same node ID
+    /// for the same machine every time (None = a throwaway identity)
+    pub async fn connect(key: &Key, addr: Option<SocketAddr>, identity: Option<iroh::SecretKey>) -> Result<Client> {
+        let mut b = Endpoint::builder(presets::N0);
+        if let Some(sk) = identity {
+            b = b.secret_key(sk);
+        }
+        let ep = b.bind().await?;
         let mut target = EndpointAddr::new(key.id);
         if let Some(a) = addr {
             target = target.with_ip_addr(a);
@@ -373,7 +411,7 @@ mod attack_tests {
         std::fs::write(dir.join("a.txt"), "hello").unwrap();
         repo.commit("init").unwrap();
         let (rw, ro) = (new_token(), new_token());
-        repo.save_tokens(&[Token { token: rw.clone(), role: "rw".into() }, Token { token: ro.clone(), role: "ro".into() }]).unwrap();
+        repo.save_tokens(&[Token { token: rw.clone(), role: "rw".into(), name: "tester-rw".into() }, Token { token: ro.clone(), role: "ro".into(), name: String::new() }]).unwrap();
         let server = local_ep(Some(repo.secret_key().unwrap()), true).await;
         let addr = EndpointAddr::new(server.id()).with_ip_addr(server.bound_sockets()[0]);
         tokio::spawn(accept_loop(server, repo));
@@ -576,6 +614,23 @@ mod attack_tests {
         let c2 = commit_obj(Some(before.clone()), &hash(&t2));
         assert!(is_err(&try_push(&e, vec![full(&t2).1, full(&c2).1], &hash(&c2)).await));
         assert_eq!(head(&e).await, before);
+        let _ = std::fs::remove_dir_all(&e.dir);
+    }
+
+    #[tokio::test]
+    async fn successful_push_is_logged_with_key_name_and_node() {
+        let e = setup("pushlog").await;
+        let before = head(&e).await;
+        let (fh, f) = full(b"new file");
+        let t = tree_obj(vec![("a.txt", KIND_FILE, &hash(b"hello")), ("b.txt", KIND_FILE, &fh)]);
+        let c = commit_obj(Some(before.clone()), &hash(&t));
+        let r = try_push(&e, vec![f, full(&t).1, full(&c).1], &hash(&c)).await;
+        assert!(matches!(r, Resp::Ok), "valid push accepted");
+        let log = Repo { root: e.dir.clone() }.pushlog().unwrap();
+        assert_eq!(log.len(), 1);
+        assert_eq!(log[0].key, "tester-rw");
+        assert_eq!(log[0].node, e._client.id().to_string());
+        assert_eq!((log[0].old.as_deref(), log[0].new.as_str(), log[0].commits), (Some(before.as_str()), hash(&c).as_str(), 1));
         let _ = std::fs::remove_dir_all(&e.dir);
     }
 

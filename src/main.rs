@@ -85,6 +85,12 @@ enum Cmd {
     },
     /// Switch branch (creating it if needed)
     Switch { branch: String },
+    /// Show who pushed what to this machine (newest first)
+    Pushlog {
+        /// How many entries to show
+        #[arg(short = 'n', long, default_value_t = 20)]
+        limit: usize,
+    },
     /// Manage access keys
     Key {
         #[command(subcommand)]
@@ -98,11 +104,14 @@ enum KeyCmd {
     List,
     /// Create a new key (--ro = pull only)
     Add {
+        /// Label shown in server logs and `pvc pushlog`, e.g. laptop-hanh
+        #[arg(long)]
+        name: Option<String>,
         #[arg(long)]
         ro: bool,
     },
-    /// Revoke a key (by the first 8 characters of its token)
-    Revoke { prefix: String },
+    /// Revoke a key by its name, or by the first 8+ characters of its token
+    Revoke { name_or_prefix: String },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -129,7 +138,7 @@ async fn run() -> Result<()> {
     match cli.cmd {
         Cmd::Init => {
             let repo = Repo::init(&std::env::current_dir()?)?;
-            let key = add_key(&repo, false)?;
+            let key = add_key(&repo, false, Some("owner"))?;
             println!("Repository created. Read-write KEY for other machines to connect:\n\n  {key}\n");
             println!("Next: `pvc commit -m \"init\"`, then `pvc serve`");
         }
@@ -137,7 +146,7 @@ async fn run() -> Result<()> {
         Cmd::Connect { key, addr } => {
             let k = net::decode_key(&key)?;
             // verify connection + key first, only then create the repo
-            let c = net::Client::connect(&k, addr).await?;
+            let c = net::Client::connect(&k, addr, None).await?;
             let existing = Repo::find().ok();
             let branch = match &existing { Some(r) => r.head_branch()?, None => "main".into() };
             let main_ref = c.get_ref(&branch).await?;
@@ -307,20 +316,50 @@ async fn run() -> Result<()> {
             repo.set_head_branch(&branch)?;
             println!("Switched to branch {branch}");
         }
+        Cmd::Pushlog { limit } => {
+            let repo = Repo::find()?;
+            let log = repo.pushlog()?;
+            if log.is_empty() {
+                println!("No pushes recorded on this machine yet.");
+            }
+            for r in log.iter().rev().take(limit) {
+                let t = jiff::Timestamp::from_second(r.time as i64)
+                    .map(|ts| ts.to_zoned_datetime(jiff::tz::TimeZone::system()).strftime("%Y-%m-%d %H:%M:%S").to_string())
+                    .unwrap_or_default();
+                let old = r.old.as_deref().map(|h| &h[..12.min(h.len())]).unwrap_or("(new)");
+                let node = &r.node[..10.min(r.node.len())];
+                println!(
+                    "{t}  {:<20} {:<16} {old} -> {}  {} commit(s)  node {node}",
+                    store::clean(&r.key),
+                    store::clean(&r.branch),
+                    &r.new[..12.min(r.new.len())],
+                    r.commits
+                );
+            }
+        }
         Cmd::Key { cmd } => {
             let repo = Repo::find()?;
             match cmd {
                 KeyCmd::List => {
                     let id = repo.secret_key()?.public();
                     for t in repo.tokens()? {
-                        println!("[{}] {}  {}", t.role, &t.token[..8], net::encode_key(&id, &t.token)?);
+                        let name = if t.name.is_empty() { "(unnamed)" } else { t.name.as_str() };
+                        println!("{name:<20} {}  {}  {}", t.role, &t.token[..8], net::encode_key(&id, &t.token)?);
                     }
                 }
-                KeyCmd::Add { ro } => println!("{}", add_key(&repo, ro)?),
-                KeyCmd::Revoke { prefix } => {
+                KeyCmd::Add { name, ro } => {
+                    let key = add_key(&repo, ro, name.as_deref())?;
+                    eprintln!("New {} key{}:", if ro { "read-only" } else { "read-write" }, name.map(|n| format!(" \"{n}\"")).unwrap_or_default());
+                    println!("{key}");
+                }
+                KeyCmd::Revoke { name_or_prefix: q } => {
                     let mut t = repo.tokens()?;
                     let n = t.len();
-                    t.retain(|x| !x.token.starts_with(&prefix));
+                    let by_name = t.iter().any(|x| !x.name.is_empty() && x.name == q);
+                    if !by_name && q.len() < 8 {
+                        bail!("no key named {q:?}; to revoke by token prefix, give at least 8 characters");
+                    }
+                    t.retain(|x| if by_name { x.name != q } else { !x.token.starts_with(&q) });
                     repo.save_tokens(&t)?;
                     println!("Revoked {} key(s)", n - t.len());
                 }
@@ -330,10 +369,17 @@ async fn run() -> Result<()> {
     Ok(())
 }
 
-fn add_key(repo: &Repo, ro: bool) -> Result<String> {
+fn add_key(repo: &Repo, ro: bool, name: Option<&str>) -> Result<String> {
     let token = net::new_token();
     let mut t = repo.tokens()?;
-    t.push(Token { token: token.clone(), role: if ro { "ro".into() } else { "rw".into() } });
+    let name = name.unwrap_or("").to_string();
+    if !name.is_empty() {
+        store::valid_key_name(&name)?;
+        if t.iter().any(|x| x.name == name) {
+            bail!("a key named {name:?} already exists");
+        }
+    }
+    t.push(Token { token: token.clone(), role: if ro { "ro".into() } else { "rw".into() }, name });
     repo.save_tokens(&t)?;
     net::encode_key(&repo.secret_key()?.public(), &token)
 }
@@ -342,5 +388,5 @@ async fn client(repo: &Repo) -> Result<net::Client> {
     let r: Remote = serde_json::from_slice(
         &std::fs::read(repo.dir().join("remote.json")).context("not connected — run `pvc connect --key=...`")?,
     )?;
-    net::Client::connect(&net::decode_key(&r.key)?, r.addr).await
+    net::Client::connect(&net::decode_key(&r.key)?, r.addr, Some(repo.client_key()?)).await
 }
