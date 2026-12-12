@@ -148,6 +148,9 @@ pub struct MergeState {
     pub theirs: String,
     pub label: String,
     pub conflicts: Vec<String>,
+    /// a revert in progress: finishing it makes a normal (single-parent) commit
+    #[serde(default)]
+    pub revert: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -809,7 +812,8 @@ impl Repo {
         if merging.is_none() && tree == self.tree_of(&parent)? {
             return Ok(None);
         }
-        let h = self.write_commit(parent, merging.map(|m| m.theirs), message, tree.clone())?;
+        let second = merging.and_then(|m| (!m.revert).then_some(m.theirs));
+        let h = self.write_commit(parent, second, message, tree.clone())?;
         self.set_ref(&branch, &h)?;
         self.save_head_cache(&self.read_commit(&h)?.tree, &tree);
         self.clear_merge_state();

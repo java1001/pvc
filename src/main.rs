@@ -83,6 +83,23 @@ enum Cmd {
         #[arg(long)]
         abort: bool,
     },
+    /// Undo a commit, or go back to an earlier version — always as a new commit
+    ///
+    ///   pvc revert HEAD                 undo the last commit
+    ///   pvc revert a1b2c3               undo one earlier commit (keeps later ones)
+    ///   pvc revert --to a1b2c3          make all files match version a1b2c3
+    ///   pvc revert --to HEAD~3 app.py   restore only app.py from 3 commits ago
+    #[command(verbatim_doc_comment)]
+    Revert {
+        /// Without --to: the commit to undo. With --to: files/directories to restore
+        args: Vec<String>,
+        /// Make the files match this earlier version instead
+        #[arg(long)]
+        to: Option<String>,
+        /// Commit message (default: generated)
+        #[arg(short, long)]
+        message: Option<String>,
+    },
     /// Switch branch (creating it if needed)
     Switch { branch: String },
     /// Show who pushed what to this machine (newest first)
@@ -295,6 +312,35 @@ async fn run() -> Result<()> {
                 }
                 let h = repo.resolve(&t)?;
                 merge::print(&merge::merge_into_head(&repo, &h, &t)?, &t);
+            }
+        }
+        Cmd::Revert { args, to, message } => {
+            let repo = Repo::find()?;
+            match to {
+                Some(t) => {
+                    let target = repo.resolve(&t)?;
+                    match merge::revert_to(&repo, &target, &args, message.as_deref())? {
+                        Some(h) => println!("[{}] reverted to {} — run `pvc push` to update the remote", &h[..12], &target[..12]),
+                        None => println!("Already matches {}.", &target[..12]),
+                    }
+                }
+                None => {
+                    let [c] = args.as_slice() else {
+                        bail!("give one commit to undo (e.g. `pvc revert HEAD`), or use --to <commit> to go back to a version");
+                    };
+                    let target = repo.resolve(c)?;
+                    match merge::revert_commit(&repo, &target, message.as_deref())? {
+                        merge::RevertOutcome::Done(h) => println!("[{}] reverted {} — run `pvc push` to update the remote", &h[..12], &target[..12]),
+                        merge::RevertOutcome::Nothing => println!("Nothing to revert: those changes are already undone."),
+                        merge::RevertOutcome::Conflicts(cs) => {
+                            println!("Reverting {} conflicts with later changes in {} file(s):", &target[..12], cs.len());
+                            for c in &cs {
+                                println!("  ! {}  — {}", store::clean(&c.path), c.reason);
+                            }
+                            println!("\nResolve the <<<<<<< sections, then `pvc commit -m \"revert ...\"`, or `pvc merge --abort` to cancel.");
+                        }
+                    }
+                }
             }
         }
         Cmd::Switch { branch } => {

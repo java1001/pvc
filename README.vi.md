@@ -141,7 +141,9 @@ journalctl -u pvc-myapp -f           # xem các lần push đến
 | `pvc diff [A] [B]` | So sánh working tree, commit, branch, `HEAD~N` |
 | `pvc diff --remote` | So sánh với máy kia, không sửa gì local |
 | `pvc switch <branch>` | Đổi branch (tạo mới nếu chưa có) |
-| `pvc merge <branch>` / `--abort` | Merge branch / hủy merge dở |
+| `pvc merge <branch>` / `--abort` | Merge branch / hủy merge (hoặc revert) dở |
+| `pvc revert <commit>` | Hủy một commit, bằng một commit mới |
+| `pvc revert --to <commit> [paths]` | Đưa toàn bộ file (hoặc chỉ `paths`) về phiên bản cũ, bằng một commit mới |
 | `pvc key add [--name N] [--ro]` | Tạo key mới, có thể đặt tên (`--ro` = chỉ được pull) |
 | `pvc key list` / `pvc key revoke <tên>` | Liệt kê / thu hồi key theo tên |
 | `pvc pushlog [-n N]` | Trên server: xem ai đã push gì, mới nhất trước |
@@ -210,6 +212,23 @@ pvc push                        # lúc này file trên server mới thay đổi
 - Sửa cùng chỗ: file có dấu `<<<<<<< local / ======= / >>>>>>> remote/main`. Sửa tay rồi `pvc commit`, hoặc `pvc merge --abort` để hủy.
 - Một bên xóa, một bên sửa: giữ bản sửa và báo conflict.
 - File nhị phân bị sửa cả hai bên: giữ bản local và báo conflict.
+
+## Hoàn tác (revert)
+
+`pvc revert` không bao giờ viết lại lịch sử: nó luôn tạo ra **một commit mới**, nên `pvc push` vẫn là fast-forward bình thường và rollback code đang chạy trên server là an toàn.
+
+```bash
+pvc revert HEAD                  # hủy commit gần nhất
+pvc revert a1b2c3                # hủy một commit cũ, giữ các commit sau nó
+pvc revert --to a1b2c3           # đưa toàn bộ file về đúng phiên bản a1b2c3
+pvc revert --to HEAD~3 app.py    # chỉ đưa app.py (hoặc một thư mục) về bản 3 commit trước
+pvc push                         # cập nhật lên server
+```
+
+Tìm commit bằng `pvc log`, xem commit đó đã thay đổi gì bằng `pvc diff <commit>~1 <commit>`.
+
+- `pvc revert <commit>` chỉ hủy thay đổi của đúng commit đó. Nếu các commit sau cũng sửa cùng những dòng ấy, file sẽ có dấu conflict: sửa xong thì `pvc commit -m "..."`, hoặc `pvc merge --abort` để hủy.
+- `pvc revert --to <commit>` đưa file về y hệt phiên bản đó (file được thêm sau phiên bản đó sẽ bị xóa). Lệnh sẽ từ chối nếu phải ghi đè lên file anh đang sửa mà chưa commit.
 
 ## Hiệu năng
 

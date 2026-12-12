@@ -184,7 +184,9 @@ journalctl -u pvc-myapp -f           # see pushes as they arrive
 | `pvc diff ... --stat` / `-- path/` | Summary only / limit to files or folders |
 | `pvc switch <branch>` | Switch to a branch, creating it if needed |
 | `pvc merge <branch>` | Merge another branch into the current one |
-| `pvc merge --abort` | Cancel an in-progress merge |
+| `pvc merge --abort` | Cancel an in-progress merge (or revert) |
+| `pvc revert <commit>` | Undo one commit, as a new commit |
+| `pvc revert --to <commit> [paths]` | Make all files (or only `paths`) match an earlier version, as a new commit |
 | `pvc key add [--name N] [--ro]` | Create a new key, optionally named (`--ro` = pull only) |
 | `pvc key list` | List keys with their names |
 | `pvc key revoke <name>` | Revoke a key by name, or by the first 8+ characters of its token (takes effect immediately) |
@@ -273,6 +275,23 @@ When both machines changed the same branch, `pvc pull` does a three-way merge:
 - **Binary file changed on both sides:** your version is kept and reported as a conflict.
 
 While a merge is in progress, `push`, `pull` and `switch` are blocked, and `commit` refuses files that still contain conflict markers.
+
+## Undoing changes
+
+`pvc revert` never rewrites history: it always makes a **new commit**, so `pvc push` is a normal fast-forward and rolling back a deployed server is safe.
+
+```bash
+pvc revert HEAD                  # undo the last commit
+pvc revert a1b2c3                # undo one earlier commit, keep everything after it
+pvc revert --to a1b2c3           # make all files match version a1b2c3
+pvc revert --to HEAD~3 app.py    # restore only app.py (or a directory) from 3 commits ago
+pvc push                         # update the server
+```
+
+Find the commit with `pvc log` and check what it changed with `pvc diff <commit>~1 <commit>`.
+
+- `pvc revert <commit>` undoes just that commit's changes. If later commits edited the same lines, you get conflict markers: fix them and `pvc commit -m "..."`, or `pvc merge --abort` to cancel.
+- `pvc revert --to <commit>` makes the files exactly match that version (files added since then are removed). It refuses if it would overwrite files you've edited but not committed.
 
 ## How it works
 
