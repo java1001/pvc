@@ -100,7 +100,7 @@ pvc commit -m "initial import"
 pvc push                     # the files appear in /srv/myapp on the server
 ```
 
-`--addr` is optional. Without it, pvc finds the server through iroh's public discovery and relay service, which also works when both machines are behind NAT. Run `pvc ping` to see whether the connection is direct (NAT hole punching worked) or going through a relay. `PVC_KEY=...` keeps the key out of your shell history (`--key=<KEY>` works too).
+`--addr` is optional. Without it, pvc finds the server through iroh's public discovery and relay service, which also works when both machines are behind NAT. Run `pvc ping` to see whether the connection is direct (NAT hole punching worked) or going through a relay; see [Testing the connection](#testing-the-connection-nat-traversal). `PVC_KEY=...` keeps the key out of your shell history (`--key=<KEY>` works too).
 
 **The other direction:** any machine can serve. Run `pvc key add` and `pvc serve` on the laptop, then `pvc connect` from the server.
 
@@ -247,6 +247,72 @@ Push main -> 7eee756d36e3
   # add the line:  pvc ALL=(root) NOPASSWD: /usr/bin/systemctl restart myapp
   ```
 - With `ProtectSystem=strict`, the hook can only write to the paths in `ReadWritePaths=`. If your build writes elsewhere (e.g. `~/.cache`, `~/.npm`), add those paths.
+
+## Testing the connection (NAT traversal)
+
+You only need one laptop and one Linux VPS to check that pvc connects in each situation. `pvc ping` shows whether the connection is **direct** (UDP straight between the machines, after NAT hole punching) or going through a **relay** (fallback; still end-to-end encrypted, just slower).
+
+### Test 1: laptop behind NAT, server with a public IP
+
+Run `pvc serve` on the VPS as usual (see [Quick start](#quick-start)). On the laptop, connect **without** `--addr`, so pvc has to find the server through discovery:
+
+```bash
+mkdir /tmp/nat1 && cd /tmp/nat1
+PVC_KEY=<KEY> pvc connect
+pvc ping -n 10
+pvc pull
+```
+
+### Test 2: both machines behind NAT
+
+Run the server inside a Docker container on the VPS, without publishing any port (no `-p`). The container sits behind Docker's NAT and can't accept incoming connections. This is the hard case.
+
+On the VPS (Ubuntu; skip the first line if Docker is installed):
+
+```bash
+apt update && apt install -y docker.io && systemctl enable --now docker
+docker run -d --name pvc-nat -v /usr/local/bin/pvc:/usr/local/bin/pvc:ro ubuntu:24.04 sleep infinity
+docker exec pvc-nat bash -c 'apt-get update -qq && apt-get install -y -qq ca-certificates >/dev/null'
+docker exec pvc-nat bash -c 'mkdir -p /repo && cd /repo && echo hello > a.txt && pvc init && pvc commit -m init'
+docker exec -w /repo pvc-nat pvc key list
+docker exec -d -w /repo pvc-nat pvc serve
+```
+
+Copy the key printed by `pvc key list`, then on the laptop:
+
+```bash
+mkdir /tmp/nat2 && cd /tmp/nat2
+PVC_KEY=<KEY_FROM_DOCKER> pvc connect
+pvc ping -n 10
+pvc pull && cat a.txt
+echo test > b.txt && pvc commit -m b && pvc push
+```
+
+`cat a.txt` should print `hello`. To check the push arrived, run `docker exec pvc-nat cat /repo/b.txt` on the VPS: it should print `test`.
+
+### Test 3: hard NAT (mobile network)
+
+Connect the laptop to a phone's 4G/5G hotspot and repeat `pvc ping -n 10` in `/tmp/nat2`. Mobile carriers often use carrier-grade NAT, where hole punching can fail. This is how you check that the relay fallback works.
+
+### Reading the result
+
+A real run of Test 2 (laptop in Vietnam, server in San Francisco):
+
+```
+Connecting to node c7ff1f9c27 using discovery (no --addr)...
+Connected in 2158 ms
+#1   290 ms   via relay https://usw1-1.relay.n0.iroh.link./ (rtt 770 ms)
+#2   184 ms   via direct 203.0.113.10:53681 (rtt 212 ms)
+#3   184 ms   via direct 203.0.113.10:53681 (rtt 209 ms)
+...
+Result: direct connection (no relay in the data path)
+```
+
+- **`direct`**: hole punching worked. Connections usually start on a relay and switch to direct within a second or two, so use `-n 10`.
+- **`relay` on every line**: no direct path, but the relay fallback works. Everything still works, with higher latency.
+- **`could not reach the remote`**: a real failure. Check the server's output (`docker logs pvc-nat` for Test 2). `warning: relay/discovery unreachable` there means the server couldn't register with discovery, so connect with `--addr` or check its outbound network access.
+
+Clean up afterwards with `docker rm -f pvc-nat`, plus `apt remove -y docker.io` if you installed Docker only for this.
 
 ## Commands
 

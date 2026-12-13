@@ -212,6 +212,72 @@ Push main -> 7eee756d36e3
   ```
 - Với `ProtectSystem=strict`, hook chỉ ghi được vào các đường dẫn khai báo trong `ReadWritePaths=`. Nếu bước build ghi ra chỗ khác (ví dụ `~/.cache`, `~/.npm`), thêm các đường dẫn đó vào.
 
+## Kiểm tra kết nối (NAT traversal)
+
+Chỉ cần một laptop và một VPS Linux là kiểm tra được pvc có kết nối được trong từng tình huống hay không. Lệnh `pvc ping` cho biết kết nối đang đi **thẳng** (UDP trực tiếp giữa hai máy sau khi hole punch qua NAT) hay đi qua **relay** (đường dự phòng, vẫn mã hóa end-to-end, chỉ chậm hơn).
+
+### Test 1: laptop sau NAT, server có IP public
+
+Chạy `pvc serve` trên VPS như bình thường (xem phần [Dùng nhanh](#dùng-nhanh)). Trên laptop, kết nối **không dùng** `--addr`, để pvc phải tự tìm server qua discovery:
+
+```bash
+mkdir /tmp/nat1 && cd /tmp/nat1
+PVC_KEY=<KEY> pvc connect
+pvc ping -n 10
+pvc pull
+```
+
+### Test 2: cả hai máy đều sau NAT
+
+Chạy server bên trong một container Docker trên VPS, không mở port nào (không dùng `-p`). Container nằm sau NAT của Docker nên không nhận được kết nối từ ngoài vào. Đây là trường hợp khó.
+
+Trên VPS (Ubuntu; bỏ qua dòng đầu nếu đã có Docker):
+
+```bash
+apt update && apt install -y docker.io && systemctl enable --now docker
+docker run -d --name pvc-nat -v /usr/local/bin/pvc:/usr/local/bin/pvc:ro ubuntu:24.04 sleep infinity
+docker exec pvc-nat bash -c 'apt-get update -qq && apt-get install -y -qq ca-certificates >/dev/null'
+docker exec pvc-nat bash -c 'mkdir -p /repo && cd /repo && echo hello > a.txt && pvc init && pvc commit -m init'
+docker exec -w /repo pvc-nat pvc key list
+docker exec -d -w /repo pvc-nat pvc serve
+```
+
+Copy KEY do lệnh `pvc key list` in ra, rồi trên laptop:
+
+```bash
+mkdir /tmp/nat2 && cd /tmp/nat2
+PVC_KEY=<KEY_TỪ_DOCKER> pvc connect
+pvc ping -n 10
+pvc pull && cat a.txt
+echo test > b.txt && pvc commit -m b && pvc push
+```
+
+`cat a.txt` phải in ra `hello`. Để kiểm tra push đã tới server, chạy `docker exec pvc-nat cat /repo/b.txt` trên VPS: phải in ra `test`.
+
+### Test 3: NAT khó (mạng di động)
+
+Cho laptop dùng hotspot 4G/5G của điện thoại, rồi chạy lại `pvc ping -n 10` trong `/tmp/nat2`. Nhà mạng di động thường dùng NAT nhiều lớp (CGNAT), nên hole punching có thể thất bại. Đây là cách kiểm tra đường dự phòng qua relay có hoạt động không.
+
+### Đọc kết quả
+
+Kết quả thật của Test 2 (laptop ở Việt Nam, server ở San Francisco):
+
+```
+Connecting to node c7ff1f9c27 using discovery (no --addr)...
+Connected in 2158 ms
+#1   290 ms   via relay https://usw1-1.relay.n0.iroh.link./ (rtt 770 ms)
+#2   184 ms   via direct 203.0.113.10:53681 (rtt 212 ms)
+#3   184 ms   via direct 203.0.113.10:53681 (rtt 209 ms)
+...
+Result: direct connection (no relay in the data path)
+```
+
+- **`direct`**: hole punching thành công. Kết nối thường bắt đầu qua relay rồi chuyển sang đi thẳng sau 1–2 giây, nên hãy dùng `-n 10`.
+- **`relay` ở mọi dòng**: không đi thẳng được, nhưng đường dự phòng qua relay hoạt động. Mọi thứ vẫn dùng được, chỉ có độ trễ cao hơn.
+- **`could not reach the remote`**: đây mới là lỗi thật. Xem output của server (`docker logs pvc-nat` với Test 2). Nếu thấy `warning: relay/discovery unreachable` nghĩa là server chưa đăng ký được với discovery: hãy kết nối bằng `--addr`, hoặc kiểm tra kết nối ra ngoài của server.
+
+Test xong thì dọn bằng `docker rm -f pvc-nat`, và `apt remove -y docker.io` nếu chỉ cài Docker cho bài test này.
+
 ## Các lệnh
 
 | Lệnh | Việc |
