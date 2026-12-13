@@ -455,6 +455,33 @@ impl Client {
         Ok(())
     }
 
+    /// How the connection currently reaches the remote: a direct UDP path or a relay
+    pub fn path(&self) -> String {
+        let paths = self.conn.paths();
+        for p in paths.iter() {
+            if p.is_selected() {
+                let rtt = p.rtt().as_millis();
+                return match p.remote_addr() {
+                    iroh::TransportAddr::Ip(a) => format!("direct {a} (rtt {rtt} ms)"),
+                    iroh::TransportAddr::Relay(u) => format!("relay {u} (rtt {rtt} ms)"),
+                    other => format!("{other:?} (rtt {rtt} ms)"),
+                };
+            }
+        }
+        "unknown".into()
+    }
+
+    pub fn is_direct(&self) -> bool {
+        self.conn.paths().iter().any(|p| p.is_selected() && p.is_ip())
+    }
+
+    /// One authenticated request/response round trip
+    pub async fn ping(&self) -> Result<std::time::Duration> {
+        let t = std::time::Instant::now();
+        self.call(Req::GetRef { branch: "main".into() }).await?;
+        Ok(t.elapsed())
+    }
+
     pub async fn hook_status(&self, branch: &str, commit: &str, offset: u64) -> Result<HookView> {
         match self.call(Req::HookStatus { branch: branch.into(), commit: commit.into(), offset }).await? {
             Resp::Hook(v) => Ok(v),

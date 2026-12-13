@@ -28,13 +28,30 @@ Sometimes you just want to move code between your own machines (a laptop and a V
 
 ## Install
 
-Requires Rust 1.91+ and a C compiler (for zstd).
+**Prebuilt binary** (macOS Apple Silicon / Intel, Linux x86_64 / ARM64), no Rust needed. Pick your platform:
+
+```bash
+# macOS, Apple Silicon (M1–M4)
+curl -fsSL https://github.com/java1001/pvc/releases/latest/download/pvc-aarch64-apple-darwin.tar.gz | tar xz pvc
+# macOS, Intel
+curl -fsSL https://github.com/java1001/pvc/releases/latest/download/pvc-x86_64-apple-darwin.tar.gz | tar xz pvc
+# Linux x86_64
+curl -fsSL https://github.com/java1001/pvc/releases/latest/download/pvc-x86_64-unknown-linux-gnu.tar.gz | tar xz pvc
+# Linux ARM64
+curl -fsSL https://github.com/java1001/pvc/releases/latest/download/pvc-aarch64-unknown-linux-gnu.tar.gz | tar xz pvc
+
+sudo install -m 755 pvc /usr/local/bin/pvc && rm pvc
+pvc --version
+```
+
+Each release also lists a `SHA256SUMS` file to verify downloads. The macOS binaries aren't signed: if you download them with a browser instead of `curl`, macOS may block them. Run `xattr -d com.apple.quarantine pvc` once to allow it.
+
+**From source** (Rust 1.91+ and a C compiler for zstd):
 
 ```bash
 # macOS: xcode-select --install     Ubuntu/Debian: sudo apt install -y build-essential
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh    # if you don't have Rust
 cargo install --git https://github.com/java1001/pvc
-pvc --version
 ```
 
 ## Quick start
@@ -83,7 +100,7 @@ pvc commit -m "initial import"
 pvc push                     # the files appear in /srv/myapp on the server
 ```
 
-`--addr` is optional. Without it, pvc finds the server through iroh's public discovery and relay service, which also works when both machines are behind NAT. `PVC_KEY=...` keeps the key out of your shell history (`--key=<KEY>` works too).
+`--addr` is optional. Without it, pvc finds the server through iroh's public discovery and relay service, which also works when both machines are behind NAT. Run `pvc ping` to see whether the connection is direct (NAT hole punching worked) or going through a relay. `PVC_KEY=...` keeps the key out of your shell history (`--key=<KEY>` works too).
 
 **The other direction:** any machine can serve. Run `pvc key add` and `pvc serve` on the laptop, then `pvc connect` from the server.
 
@@ -110,13 +127,11 @@ dist/
 
 ## Running on a Linux server (Ubuntu/Debian)
 
-**1. Install** (as the user that owns the project directory):
+**1. Install** the prebuilt binary (or build from source, see [Install](#install)):
 
 ```bash
-sudo apt update && sudo apt install -y build-essential curl
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
-source ~/.cargo/env
-cargo install --git https://github.com/java1001/pvc
+curl -fsSL https://github.com/java1001/pvc/releases/latest/download/pvc-x86_64-unknown-linux-gnu.tar.gz | tar xz pvc
+sudo install -m 755 pvc /usr/local/bin/pvc && rm pvc
 ```
 
 **2. Open the port.** pvc uses QUIC, which runs over **UDP**:
@@ -138,7 +153,7 @@ Wants=network-online.target
 [Service]
 User=deploy
 WorkingDirectory=/srv/myapp
-ExecStart=/home/deploy/.cargo/bin/pvc serve --port 7777
+ExecStart=/usr/local/bin/pvc serve --port 7777
 Restart=always
 # hardening: pvc can only write inside the project directory
 NoNewPrivileges=true
@@ -244,6 +259,7 @@ Push main -> 7eee756d36e3
 | `pvc push [branch]` | Send your commits (fast-forward only — pull first if the remote moved) |
 | `pvc commit -m MSG` | Snapshot the whole working directory |
 | `pvc commit -m MSG a.py src/` | Commit only these files/directories; other changes stay uncommitted |
+| `pvc ping [-n N]` | Check the connection: round-trip time, and whether it's direct or via a relay |
 | `pvc status` | Show added (`+`), modified (`~`) and deleted (`-`) files |
 | `pvc log` | Show history with dates; merge commits are marked `[merge]` |
 | `pvc diff` | Working directory vs the last commit |

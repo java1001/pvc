@@ -66,6 +66,12 @@ enum Cmd {
         /// Only commit these files/directories (default: everything)
         paths: Vec<String>,
     },
+    /// Check the connection to the remote: round-trip time, and whether it goes direct or via a relay
+    Ping {
+        /// Number of round trips (one per second)
+        #[arg(short = 'n', long, default_value_t = 5)]
+        count: u32,
+    },
     /// Show changed files
     Status,
     /// Compare two versions
@@ -373,6 +379,37 @@ async fn run() -> Result<()> {
                 Some(h) => println!("[{}] {}", &h[..12], message),
                 None => println!("Nothing to commit."),
             }
+        }
+        Cmd::Ping { count } => {
+            let repo = Repo::find()?;
+            let r: Remote = serde_json::from_slice(
+                &std::fs::read(repo.dir().join("remote.json")).context("not connected — run `pvc connect --key=...`")?,
+            )?;
+            let k = net::decode_key(&r.key)?;
+            let how = match r.addr {
+                Some(a) => format!("direct address {a}"),
+                None => "discovery (no --addr)".into(),
+            };
+            println!("Connecting to node {} using {how}...", k.id.fmt_short());
+            let t = std::time::Instant::now();
+            let c = net::Client::connect(&k, r.addr, Some(repo.client_key()?)).await?;
+            println!("Connected in {} ms", t.elapsed().as_millis());
+            for i in 1..=count.max(1) {
+                let d = c.ping().await?;
+                println!("#{i}  {:>4} ms   via {}", d.as_millis(), c.path());
+                if i < count {
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                }
+            }
+            println!(
+                "{}",
+                if c.is_direct() {
+                    "Result: direct connection (no relay in the data path)"
+                } else {
+                    "Result: going through a relay (direct path not established; traffic is still end-to-end encrypted)"
+                }
+            );
+            c.close().await;
         }
         Cmd::Status => {
             let repo = Repo::find()?;

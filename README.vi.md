@@ -8,7 +8,25 @@ Công cụ quản lý source code tự host, gọn nhẹ: một binary, một ke
 
 ## Cài đặt
 
-Cần Rust 1.91 trở lên và trình biên dịch C (zstd cần dùng).
+**Binary build sẵn** (macOS Apple Silicon / Intel, Linux x86_64 / ARM64), không cần cài Rust. Chọn dòng hợp với máy của bạn:
+
+```bash
+# macOS, Apple Silicon (M1–M4)
+curl -fsSL https://github.com/java1001/pvc/releases/latest/download/pvc-aarch64-apple-darwin.tar.gz | tar xz pvc
+# macOS, Intel
+curl -fsSL https://github.com/java1001/pvc/releases/latest/download/pvc-x86_64-apple-darwin.tar.gz | tar xz pvc
+# Linux x86_64
+curl -fsSL https://github.com/java1001/pvc/releases/latest/download/pvc-x86_64-unknown-linux-gnu.tar.gz | tar xz pvc
+# Linux ARM64
+curl -fsSL https://github.com/java1001/pvc/releases/latest/download/pvc-aarch64-unknown-linux-gnu.tar.gz | tar xz pvc
+
+sudo install -m 755 pvc /usr/local/bin/pvc && rm pvc
+pvc --version
+```
+
+Mỗi bản release có file `SHA256SUMS` để kiểm tra file tải về. Binary macOS chưa được ký: nếu tải bằng trình duyệt thay vì `curl`, macOS có thể chặn không cho chạy. Khi đó chạy `xattr -d com.apple.quarantine pvc` một lần là được.
+
+**Build từ source** (cần Rust 1.91 trở lên và trình biên dịch C cho zstd):
 
 ```bash
 # macOS: xcode-select --install     Ubuntu/Debian: sudo apt install -y build-essential
@@ -75,10 +93,9 @@ dist/
 **1. Cài đặt** (bằng user sở hữu thư mục project):
 
 ```bash
-sudo apt update && sudo apt install -y build-essential curl
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
-source ~/.cargo/env
-cargo install --git https://github.com/java1001/pvc
+# binary build sẵn (hoặc build từ source, xem phần Cài đặt)
+curl -fsSL https://github.com/java1001/pvc/releases/latest/download/pvc-x86_64-unknown-linux-gnu.tar.gz | tar xz pvc
+sudo install -m 755 pvc /usr/local/bin/pvc && rm pvc
 ```
 
 **2. Mở cổng.** QUIC chạy trên **UDP**:
@@ -100,7 +117,7 @@ Wants=network-online.target
 [Service]
 User=deploy
 WorkingDirectory=/srv/myapp
-ExecStart=/home/deploy/.cargo/bin/pvc serve --port 7777
+ExecStart=/usr/local/bin/pvc serve --port 7777
 Restart=always
 # chỉ cho pvc ghi vào thư mục project
 NoNewPrivileges=true
@@ -206,6 +223,7 @@ Push main -> 7eee756d36e3
 | `pvc push [branch]` | Đẩy commit lên (chỉ fast-forward) |
 | `pvc commit -m MSG` | Snapshot toàn bộ thư mục |
 | `pvc commit -m MSG a.py src/` | Chỉ commit các file/thư mục này, thay đổi khác giữ nguyên |
+| `pvc ping [-n N]` | Kiểm tra kết nối: thời gian round-trip, và đang đi thẳng hay qua relay |
 | `pvc status` / `pvc log` | Xem thay đổi / lịch sử kèm ngày giờ |
 | `pvc diff [A] [B]` | So sánh working tree, commit, branch, `HEAD~N` |
 | `pvc diff --remote` | So sánh với máy kia, không sửa gì local |
