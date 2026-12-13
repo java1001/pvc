@@ -164,6 +164,75 @@ journalctl -u pvc-myapp -f           # see pushes as they arrive
 - **"would overwrite or delete local changes in: ..."**: a push would replace files that were edited directly on the server, so pvc refuses and keeps them. On the server run `pvc commit -m "server edits"`, then run `pvc pull` (merges) and `pvc push` from your laptop. Untracked files that a push doesn't touch never block it.
 - pvc only writes files. If your app needs a build or restart after a push, run that separately.
 
+## Deploy on push (post-push hook)
+
+Make the server build and restart your app after every push. On the server, create `.pvc/hooks/post-push` in the project directory. It can be any executable, and it runs in the background after each accepted push, so `pvc push` doesn't wait for the build.
+
+```bash
+# on the server, as the user that runs pvc (e.g. sudo -u pvc -s)
+cd /srv/myapp
+mkdir -p .pvc/hooks
+cat > .pvc/hooks/post-push <<'EOF'
+#!/bin/bash
+set -e
+# deploy only when main changes
+[ "$PVC_BRANCH" = "main" ] || exit 0
+exec /opt/deploy/myapp.sh
+EOF
+chmod +x .pvc/hooks/post-push
+pvc hook status          # "Hook ready"
+pvc hook run             # try it now, without pushing
+```
+
+An example `/opt/deploy/myapp.sh` for a Python app (adapt the build steps to your stack):
+
+```bash
+#!/bin/bash
+set -e
+cd /srv/myapp
+./venv/bin/pip install -q -r requirements.txt
+sudo systemctl restart myapp
+echo "deployed $PVC_NEW"
+```
+
+**Environment variables** passed to the hook:
+
+| Variable | Value |
+|---|---|
+| `PVC_EVENT` | `push` (branch) or `tag` |
+| `PVC_BRANCH` / `PVC_TAG` | the branch or tag that was pushed (the other one is empty) |
+| `PVC_OLD` / `PVC_NEW` | commit before / after (`PVC_OLD` empty for a new branch or tag) |
+| `PVC_CHECKED_OUT` | `1` if the files in the directory were updated (the pushed branch is checked out) |
+| `PVC_KEY_NAME`, `PVC_NODE` | who pushed |
+| `PVC_REPO` | the project directory (also the working directory) |
+
+**See the output on your laptop:** `pvc push` waits for the hook and prints its output live, then the result. If the hook fails, `pvc push` exits with an error.
+
+```
+$ pvc push
+Push main -> 7eee756d36e3
+── server hook output (Ctrl+C stops watching; the hook keeps running) ──
+==> building 7eee756d36e3 pushed by laptop-hanh
+==> restarting app
+==> deployed OK
+── server hook ok (2.5s) ──
+```
+
+`Ctrl+C` only stops watching, and the deploy continues on the server. Use `pvc push --no-wait` to skip waiting. Hook output is only shown to read-write keys.
+
+**Logs:** every run's output and result (`ok`, `FAILED (exit N)`, or `KILLED` after the 1-hour timeout) is kept in `.pvc/hook.log`. View it with `pvc hooklog` on the server, or `pvc hooklog --remote` from your laptop. Runs also appear in `journalctl -u pvc-myapp`. Runs are queued, never parallel.
+
+**Notes:**
+
+- **Keep deploy scripts outside the repo** (e.g. `/opt/deploy/`). A script inside the repo can be changed by anyone with a read-write key just by pushing. `.pvc/hooks/` itself can never be pushed. But builds still run pushed code (`pip install`, `npm install`, `make`…), so **a read-write key is effectively deploy access**. Give read-only keys to anyone who only needs to pull.
+- **Restart the app through its own systemd service** (`systemctl restart myapp`), not with `nohup app &`. A process started from the hook belongs to the pvc service and is stopped whenever pvc restarts.
+- **Using `sudo` in the hook:** allow only the exact command, and remove `NoNewPrivileges=true` from the pvc service (it blocks sudo):
+  ```bash
+  sudo visudo -f /etc/sudoers.d/pvc-deploy
+  # add the line:  pvc ALL=(root) NOPASSWD: /usr/bin/systemctl restart myapp
+  ```
+- With `ProtectSystem=strict`, the hook can only write to the paths in `ReadWritePaths=`. If your build writes elsewhere (e.g. `~/.cache`, `~/.npm`), add those paths.
+
 ## Commands
 
 | Command | Description |
@@ -195,6 +264,9 @@ journalctl -u pvc-myapp -f           # see pushes as they arrive
 | `pvc key list` | List keys with their names |
 | `pvc key revoke <name>` | Revoke a key by name, or by the first 8+ characters of its token (takes effect immediately) |
 | `pvc pushlog [-n N]` | On the server: who pushed what, newest first |
+| `pvc hook status` / `pvc hook run` | On the server: check / test-run the post-push hook |
+| `pvc hooklog [-n N] [--remote]` | Output of recent hook runs (`--remote`: from the server you're connected to) |
+| `pvc push --no-wait` | Push without waiting for the server's hook output |
 
 Files matched by `.gitignore` or `.pvcignore` are not tracked — see [Ignoring files](#ignoring-files).
 

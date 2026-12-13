@@ -126,6 +126,75 @@ journalctl -u pvc-myapp -f           # xem các lần push đến
 - **Gặp lỗi "would overwrite or delete local changes in: ...":** lần push sẽ ghi đè lên file vừa được sửa trực tiếp trên server, nên pvc từ chối để giữ lại bản sửa đó. Vào server chạy `pvc commit -m "server edits"`, rồi trên laptop chạy `pvc pull` (tự merge) và `pvc push`. File lạ mà push không đụng tới thì không bao giờ chặn push.
 - pvc chỉ ghi file. Nếu app cần build hay restart sau khi nhận push, anh chạy các bước đó riêng.
 
+## Deploy khi push (post-push hook)
+
+Cho server tự build và restart app sau mỗi lần push. Trên server, tạo file `.pvc/hooks/post-push` trong thư mục project. File này có thể là bất kỳ chương trình nào chạy được, và nó chạy nền sau mỗi lần push thành công, nên `pvc push` không phải chờ build xong.
+
+```bash
+# trên server, bằng user đang chạy pvc (ví dụ: sudo -u pvc -s)
+cd /srv/myapp
+mkdir -p .pvc/hooks
+cat > .pvc/hooks/post-push <<'EOF'
+#!/bin/bash
+set -e
+# chỉ deploy khi main thay đổi
+[ "$PVC_BRANCH" = "main" ] || exit 0
+exec /opt/deploy/myapp.sh
+EOF
+chmod +x .pvc/hooks/post-push
+pvc hook status          # phải thấy "Hook ready"
+pvc hook run             # chạy thử ngay, không cần push
+```
+
+Ví dụ `/opt/deploy/myapp.sh` cho một app Python (đổi các bước build cho hợp với stack của bạn):
+
+```bash
+#!/bin/bash
+set -e
+cd /srv/myapp
+./venv/bin/pip install -q -r requirements.txt
+sudo systemctl restart myapp
+echo "deployed $PVC_NEW"
+```
+
+**Biến môi trường** truyền vào hook:
+
+| Biến | Giá trị |
+|---|---|
+| `PVC_EVENT` | `push` (branch) hoặc `tag` |
+| `PVC_BRANCH` / `PVC_TAG` | branch hoặc tag vừa được push (biến còn lại để trống) |
+| `PVC_OLD` / `PVC_NEW` | commit trước / sau khi push (`PVC_OLD` trống nếu là branch hoặc tag mới) |
+| `PVC_CHECKED_OUT` | `1` nếu file trong thư mục đã được cập nhật (branch được push đang là branch hiện tại) |
+| `PVC_KEY_NAME`, `PVC_NODE` | ai đã push |
+| `PVC_REPO` | thư mục project (cũng là thư mục làm việc của hook) |
+
+**Xem output ngay trên laptop:** `pvc push` chờ hook chạy và in output trực tiếp từng dòng, cuối cùng in kết quả. Nếu hook lỗi, `pvc push` kết thúc với mã lỗi.
+
+```
+$ pvc push
+Push main -> 7eee756d36e3
+── server hook output (Ctrl+C stops watching; the hook keeps running) ──
+==> building 7eee756d36e3 pushed by laptop-hanh
+==> restarting app
+==> deployed OK
+── server hook ok (2.5s) ──
+```
+
+`Ctrl+C` chỉ dừng việc xem log, quá trình deploy trên server vẫn chạy tiếp. Dùng `pvc push --no-wait` nếu không muốn chờ. Chỉ key rw mới xem được output của hook.
+
+**Log:** output và kết quả của mỗi lần chạy (`ok`, `FAILED (exit N)`, hoặc `KILLED` nếu quá thời hạn 1 giờ) được lưu trong `.pvc/hook.log`. Xem bằng `pvc hooklog` trên server, hoặc `pvc hooklog --remote` ngay từ laptop. Các lần chạy cũng hiện trong `journalctl -u pvc-myapp`. Hook chạy lần lượt theo hàng đợi, không bao giờ chạy song song.
+
+**Lưu ý:**
+
+- **Để script deploy ngoài repo** (ví dụ `/opt/deploy/`). Script nằm trong repo thì ai có key rw cũng sửa được chỉ bằng một lần push. Riêng thư mục `.pvc/hooks/` thì không bao giờ push lên được. Tuy vậy, bước build vẫn chạy code vừa được push (`pip install`, `npm install`, `make`…), nên **key rw thực chất là quyền deploy**. Ai chỉ cần pull thì chỉ cấp key ro.
+- **Restart app qua systemd service của chính app đó** (`systemctl restart myapp`), đừng dùng `nohup app &`. Tiến trình khởi động từ hook thuộc về service pvc, nên sẽ bị tắt mỗi khi pvc restart.
+- **Nếu hook cần `sudo`:** chỉ cho phép đúng một lệnh cần thiết, và bỏ dòng `NoNewPrivileges=true` khỏi service pvc (dòng này chặn sudo):
+  ```bash
+  sudo visudo -f /etc/sudoers.d/pvc-deploy
+  # thêm dòng:  pvc ALL=(root) NOPASSWD: /usr/bin/systemctl restart myapp
+  ```
+- Với `ProtectSystem=strict`, hook chỉ ghi được vào các đường dẫn khai báo trong `ReadWritePaths=`. Nếu bước build ghi ra chỗ khác (ví dụ `~/.cache`, `~/.npm`), thêm các đường dẫn đó vào.
+
 ## Các lệnh
 
 | Lệnh | Việc |
@@ -151,6 +220,9 @@ journalctl -u pvc-myapp -f           # xem các lần push đến
 | `pvc key add [--name N] [--ro]` | Tạo key mới, có thể đặt tên (`--ro` = chỉ được pull) |
 | `pvc key list` / `pvc key revoke <tên>` | Liệt kê / thu hồi key theo tên |
 | `pvc pushlog [-n N]` | Trên server: xem ai đã push gì, mới nhất trước |
+| `pvc hook status` / `pvc hook run` | Trên server: kiểm tra / chạy thử post-push hook |
+| `pvc hooklog [-n N] [--remote]` | Output các lần chạy hook gần đây (`--remote`: lấy từ server đang kết nối) |
+| `pvc push --no-wait` | Push mà không chờ output hook của server |
 
 ## Key và nhật ký push
 

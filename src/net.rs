@@ -29,6 +29,11 @@ enum Req {
     ListTags,
     /// Create a tag on the server; tags are immutable there
     PushTag { name: String, commit: String },
+    // --- added in 0.7 ---
+    /// Follow the post-push hook run for a push of `commit` to `branch`, from byte `offset`
+    HookStatus { branch: String, commit: String, offset: u64 },
+    /// Last lines of the server's hook log
+    HookLog { lines: u32 },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -41,6 +46,21 @@ enum Resp {
     Ok,
     // --- added in 0.6 ---
     Tags(Vec<(String, String)>),
+    // --- added in 0.7 ---
+    Hook(HookView),
+    Text(String),
+}
+
+/// Wire form of `hook::View`
+#[derive(Serialize, Deserialize, Debug)]
+pub struct HookView {
+    pub state: String,
+    pub data: Vec<u8>,
+    pub offset: u64,
+    pub exit: Option<i32>,
+    pub timed_out: bool,
+    pub took_ms: u64,
+    pub note: String,
 }
 
 fn check_hashes(v: &[String]) -> Result<()> {
@@ -180,7 +200,8 @@ fn now_secs() -> u64 {
 }
 
 async fn handle(repo: &Repo, key: &Token, peer: &EndpointId, req: Req, push_lock: &Mutex<()>) -> Result<Resp> {
-    let need_rw = matches!(req, Req::Upload { .. } | Req::Push { .. } | Req::PushTag { .. });
+    // hook output can contain secrets printed by a build: read-write keys only
+    let need_rw = matches!(req, Req::Upload { .. } | Req::Push { .. } | Req::PushTag { .. } | Req::HookStatus { .. } | Req::HookLog { .. });
     if need_rw && key.role != "rw" {
         eprintln!("refused write from read-only {} (node {})", key_label(key), peer.fmt_short());
         bail!("this key is read-only (pull only)");
@@ -222,6 +243,19 @@ async fn handle(repo: &Repo, key: &Token, peer: &EndpointId, req: Req, push_lock
             Resp::Ok
         }
         Req::ListTags => Resp::Tags(repo.tags()?),
+        Req::HookStatus { branch, commit, offset } => {
+            let v = crate::hook::view(repo, &branch, &commit, offset);
+            Resp::Hook(HookView {
+                state: v.state.into(),
+                data: v.data,
+                offset: v.offset,
+                exit: v.exit,
+                timed_out: v.timed_out,
+                took_ms: v.took.as_millis() as u64,
+                note: v.note,
+            })
+        }
+        Req::HookLog { lines } => Resp::Text(crate::hook::tail(repo, lines.min(5000) as usize)),
         Req::PushTag { name, commit } => {
             let _g = push_lock.lock().await;
             valid_branch(&name)?;
@@ -248,6 +282,10 @@ async fn handle(repo: &Repo, key: &Token, peer: &EndpointId, req: Req, push_lock
                 eprintln!("warning: could not write pushlog: {e}");
             }
             println!("tag by {} (node {}): {name} -> {}", rec.key, peer.fmt_short(), &commit[..12]);
+            crate::hook::spawn(
+                repo.root.clone(),
+                crate::hook::Event { kind: "tag", name, old: None, new: commit, key: rec.key, node: rec.node, checked_out: false },
+            );
             Resp::Ok
         }
         Req::Push { branch, old, new } => {
@@ -294,6 +332,11 @@ async fn handle(repo: &Repo, key: &Token, peer: &EndpointId, req: Req, push_lock
                 old.as_deref().map(|h| &h[..12]).unwrap_or("(new)"),
                 &new[..12],
                 commits.len()
+            );
+            let checked_out = repo.head_branch()? == branch;
+            crate::hook::spawn(
+                repo.root.clone(),
+                crate::hook::Event { kind: "push", name: branch, old, new, key: rec.key, node: rec.node, checked_out },
             );
             Resp::Ok
         }
@@ -410,6 +453,22 @@ impl Client {
             self.call(Req::Upload { z: pack::seal(&batch)? }).await?;
         }
         Ok(())
+    }
+
+    pub async fn hook_status(&self, branch: &str, commit: &str, offset: u64) -> Result<HookView> {
+        match self.call(Req::HookStatus { branch: branch.into(), commit: commit.into(), offset }).await? {
+            Resp::Hook(v) => Ok(v),
+            _ => bail!("unexpected response"),
+        }
+    }
+
+    pub async fn hook_log(&self, lines: u32) -> Result<String> {
+        match self.call(Req::HookLog { lines }).await {
+            Ok(Resp::Text(t)) => Ok(t),
+            Ok(_) => bail!("unexpected response"),
+            Err(e) if e.to_string().contains("malformed request") => bail!("the remote runs an older pvc without remote hook logs — update it"),
+            Err(e) => Err(e),
+        }
     }
 
     pub async fn list_tags(&self) -> Result<Vec<(String, String)>> {
@@ -718,6 +777,85 @@ mod attack_tests {
         assert!(matches!(call(&e.conn, &e.rw, Req::ListTags).await, Resp::Tags(ref t) if t == &vec![("v1".to_string(), h.clone())]));
         let log = Repo { root: e.dir.clone() }.pushlog().unwrap();
         assert_eq!(log.iter().filter(|r| r.branch == "tag v1").count(), 1);
+        let _ = std::fs::remove_dir_all(&e.dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn accepted_push_triggers_post_push_hook() {
+        use std::os::unix::fs::PermissionsExt;
+        let e = setup("hookpush").await;
+        let hooks = e.dir.join(".pvc/hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        let out = e.dir.join(".pvc/hook-ran.txt");
+        std::fs::write(hooks.join("post-push"), format!("#!/bin/sh\necho \"$PVC_BRANCH $PVC_KEY_NAME $PVC_CHECKED_OUT $PVC_NEW\" > {}\n", out.display())).unwrap();
+        std::fs::set_permissions(hooks.join("post-push"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let before = head(&e).await;
+        let (fh, f) = full(b"deployed");
+        let t = tree_obj(vec![("a.txt", KIND_FILE, &hash(b"hello")), ("b.txt", KIND_FILE, &fh)]);
+        let c = commit_obj(Some(before), &hash(&t));
+        assert!(matches!(try_push(&e, vec![f, full(&t).1, full(&c).1], &hash(&c)).await, Resp::Ok));
+        // the hook runs in the background: wait for it
+        let mut got = String::new();
+        for _ in 0..50 {
+            if let Ok(s) = std::fs::read_to_string(&out) {
+                got = s;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert_eq!(got.trim(), format!("main tester-rw 1 {}", hash(&c)));
+        let _ = std::fs::remove_dir_all(&e.dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn client_can_follow_hook_output_live() {
+        use std::os::unix::fs::PermissionsExt;
+        let e = setup("hookfollow").await;
+        let push = |content: &'static [u8]| {
+            let e = &e;
+            async move {
+                let before = head(e).await;
+                let (fh, f) = full(content);
+                let t = tree_obj(vec![("a.txt", KIND_FILE, &hash(b"hello")), ("b.txt", KIND_FILE, &fh)]);
+                let c = commit_obj(Some(before), &hash(&t));
+                assert!(matches!(try_push(e, vec![f, full(&t).1, full(&c).1], &hash(&c)).await, Resp::Ok));
+                hash(&c)
+            }
+        };
+        // no hook: the client learns that right away
+        let c0 = push(b"v0").await;
+        let Resp::Hook(v) = call(&e.conn, &e.rw, Req::HookStatus { branch: "main".into(), commit: c0, offset: 0 }).await else { panic!() };
+        assert_eq!(v.state, "none");
+        // a hook that prints over time and fails
+        let hooks = e.dir.join(".pvc/hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        std::fs::write(hooks.join("post-push"), "#!/bin/sh\necho step1\nsleep 0.4\necho step2 >&2\nsleep 0.4\necho step3\nexit 4\n").unwrap();
+        std::fs::set_permissions(hooks.join("post-push"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let c1 = push(b"v1").await;
+        // read-only keys can't see hook output
+        assert!(is_err(&call(&e.conn, &e.ro, Req::HookStatus { branch: "main".into(), commit: c1.clone(), offset: 0 }).await));
+        assert!(is_err(&call(&e.conn, &e.ro, Req::HookLog { lines: 10 }).await));
+        let (mut offset, mut out, mut polls, mut saw_running) = (0u64, Vec::new(), 0, false);
+        let fin = loop {
+            let Resp::Hook(v) = call(&e.conn, &e.rw, Req::HookStatus { branch: "main".into(), commit: c1.clone(), offset }).await else { panic!() };
+            saw_running |= v.state == "running";
+            out.extend_from_slice(&v.data);
+            offset = v.offset;
+            if v.state == "done" {
+                break v;
+            }
+            polls += 1;
+            assert!(polls < 200, "hook never finished");
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        };
+        assert!(saw_running, "output should be visible while the hook runs");
+        assert_eq!(String::from_utf8_lossy(&out), "step1\nstep2\nstep3\n");
+        assert_eq!((fin.exit, fin.timed_out), (Some(4), false));
+        // the remote log has it too
+        let Resp::Text(log) = call(&e.conn, &e.rw, Req::HookLog { lines: 50 }).await else { panic!() };
+        assert!(log.contains("step3") && log.contains("FAILED (exit 4)"), "{log}");
         let _ = std::fs::remove_dir_all(&e.dir);
     }
 

@@ -41,6 +41,13 @@ Branch names are limited to `[A-Za-z0-9._-]`. Object IDs must be 64 lowercase he
 
 The server prints every pull and push with the key's name and the client's node ID, and appends accepted pushes to `.pvc/pushlog` (JSON lines). The log identifies the **key**, not a person: anyone holding a leaked key appears under that key's name. The log is a plain file on the server, so anyone with shell access there can edit it.
 
+## Hooks
+
+- The post-push hook lives in `.pvc/hooks/`, which is never tracked or transferred, and pushed trees can't contain `.pvc` paths. So a push can't create or change a hook. Only someone with shell access on the server can.
+- A hook that is not executable, or that any user can write to, is refused and the refusal is logged.
+- The hook runs as the pvc service user, in its own process group, one run at a time, killed after 1 hour. Its output goes to a temporary file (not a pipe), so a background process it starts can't hang later runs. Output is sanitized when shown by `pvc hooklog` or streamed to `pvc push`. Only read-write keys can follow hook output or read the hook log remotely, since builds may print secrets.
+- **Deploy-on-push means pushed code gets executed** by your build (`pip install`, `npm install`, `make`, …). Treat read-write keys as deploy credentials, and keep deploy scripts outside the repository, where a push can't modify them.
+
 ## Push rules
 
 - Fast-forward only. The new commit must descend from the server's current branch head, verified on the server.

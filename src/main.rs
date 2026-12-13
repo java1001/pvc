@@ -1,4 +1,5 @@
 mod diff;
+mod hook;
 mod merge;
 mod net;
 mod pack;
@@ -50,6 +51,9 @@ enum Cmd {
         /// Send your tags instead
         #[arg(long)]
         tags: bool,
+        /// Don't wait for (and show) the server's post-push hook output
+        #[arg(long)]
+        no_wait: bool,
     },
     /// Record changes: everything, or only the given files/directories
     ///
@@ -148,10 +152,36 @@ enum Cmd {
         #[arg(short = 'n', long, default_value_t = 20)]
         limit: usize,
     },
+    /// Server-side post-push hook (.pvc/hooks/post-push)
+    Hook {
+        #[command(subcommand)]
+        cmd: HookCmd,
+    },
+    /// Show the post-push hook's recent output (on the server)
+    Hooklog {
+        /// How many lines to show
+        #[arg(short = 'n', long, default_value_t = 60)]
+        lines: usize,
+        /// Fetch the log from the remote you're connected to (needs a read-write key)
+        #[arg(long)]
+        remote: bool,
+    },
     /// Manage access keys
     Key {
         #[command(subcommand)]
         cmd: KeyCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum HookCmd {
+    /// Show where the hook lives and whether it will run
+    Status,
+    /// Run the hook now, as if the current branch had just been pushed
+    Run {
+        /// Pretend this branch was pushed (default: the current branch)
+        #[arg(long)]
+        branch: Option<String>,
     },
 }
 
@@ -312,7 +342,7 @@ async fn run() -> Result<()> {
             c.close().await;
             println!("{sent} tag(s) pushed");
         }
-        Cmd::Push { branch, .. } => {
+        Cmd::Push { branch, no_wait, .. } => {
             let repo = Repo::find()?;
             repo.ensure_not_merging()?;
             let branch = branch.unwrap_or(repo.head_branch()?);
@@ -328,6 +358,11 @@ async fn run() -> Result<()> {
                     }
                 c.push(&repo, &branch, r, &l).await?;
                 println!("Push {branch} -> {}", &l[..12]);
+                if !no_wait {
+                    let res = watch_hook(&c, &branch, &l).await;
+                    c.close().await;
+                    return res;
+                }
             }
             c.close().await;
         }
@@ -567,6 +602,56 @@ async fn run() -> Result<()> {
                 );
             }
         }
+        Cmd::Hook { cmd } => {
+            let repo = Repo::find()?;
+            let p = hook::path(&repo);
+            match cmd {
+                HookCmd::Status => match hook::status(&repo) {
+                    hook::Status::Missing => println!("No hook. Create an executable script at {}", p.display()),
+                    hook::Status::Unusable(why) => println!("Hook at {} will NOT run: {why}", p.display()),
+                    hook::Status::Ready(_) => println!("Hook ready: {} (runs after every accepted push)", p.display()),
+                },
+                HookCmd::Run { branch } => {
+                    let hook = match hook::status(&repo) {
+                        hook::Status::Ready(h) => h,
+                        hook::Status::Missing => bail!("no hook at {}", p.display()),
+                        hook::Status::Unusable(why) => bail!("hook at {} can't run: {why}", p.display()),
+                    };
+                    let head = repo.head_branch()?;
+                    let name = branch.unwrap_or(head.clone());
+                    let new = repo.get_ref(&name)?.ok_or_else(|| anyhow!("no commits on {name}"))?;
+                    let ev = hook::Event { kind: "push", name: name.clone(), old: None, new, key: "manual".into(), node: "local".into(), checked_out: name == head };
+                    println!("Running {} for {name}...", p.display());
+                    let o = hook::run(&repo.root, &hook, &ev, hook::TIMEOUT).await?;
+                    print!("{}", o.output);
+                    match (o.timed_out, o.exit) {
+                        (true, _) => bail!("hook timed out"),
+                        (false, Some(0)) => println!("Hook finished OK in {:.1}s", o.took.as_secs_f64()),
+                        (false, Some(c)) => bail!("hook failed (exit {c})"),
+                        (false, None) => bail!("hook was killed by a signal"),
+                    }
+                }
+            }
+        }
+        Cmd::Hooklog { lines, remote } => {
+            let repo = Repo::find()?;
+            let t = if remote {
+                let c = client(&repo).await?;
+                let t = c.hook_log(lines.min(5000) as u32).await;
+                c.close().await;
+                t?
+            } else {
+                hook::tail(&repo, lines)
+            };
+            if t.is_empty() {
+                println!("The hook hasn't run yet.");
+            } else {
+                // hook output may contain terminal escapes: sanitize line by line
+                for l in t.lines() {
+                    println!("{}", store::clean(l));
+                }
+            }
+        }
         Cmd::Key { cmd } => {
             let repo = Repo::find()?;
             match cmd {
@@ -597,6 +682,72 @@ async fn run() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// After a push, stream the server's post-push hook output until it finishes.
+/// Ctrl+C only stops watching: the hook keeps running on the server.
+async fn watch_hook(c: &net::Client, branch: &str, commit: &str) -> Result<()> {
+    use std::io::Write;
+    let mut offset = 0u64;
+    let (mut started, mut said_queued) = (false, false);
+    loop {
+        let v = match c.hook_status(branch, commit, offset).await {
+            Ok(v) => v,
+            Err(e) => {
+                // an older server without this request, or a network hiccup: the push itself succeeded
+                if !e.to_string().contains("malformed request") {
+                    eprintln!("(could not follow the server hook: {e})");
+                }
+                return Ok(());
+            }
+        };
+        match v.state.as_str() {
+            "none" => return Ok(()),
+            "skipped" => {
+                eprintln!("server hook did not run: {}", store::clean(&v.note));
+                return Ok(());
+            }
+            "queued" if !said_queued => {
+                println!("(server hook queued behind another deploy...)");
+                said_queued = true;
+            }
+            _ => {}
+        }
+        if !started && (v.state == "running" || v.state == "done") {
+            println!("── server hook output (Ctrl+C stops watching; the hook keeps running) ──");
+            started = true;
+        }
+        if !v.data.is_empty() {
+            // remote output: keep newlines and tabs, neutralize other control characters
+            let text: String = String::from_utf8_lossy(&v.data)
+                .chars()
+                .map(|ch| match ch {
+                    '\n' | '\t' => ch,
+                    '\r' => '\n',
+                    c if c.is_control() => '?',
+                    c => c,
+                })
+                .collect();
+            print!("{text}");
+            let _ = std::io::stdout().flush();
+        }
+        offset = v.offset;
+        if v.state == "done" {
+            let secs = v.took_ms as f64 / 1000.0;
+            return match (v.timed_out, v.exit) {
+                (true, _) => bail!("pushed, but the server hook was killed after {secs:.0}s (timeout)"),
+                (false, Some(0)) => {
+                    println!("── server hook ok ({secs:.1}s) ──");
+                    Ok(())
+                }
+                (false, Some(code)) => bail!("pushed, but the server hook FAILED (exit {code}) — see the output above"),
+                (false, None) => bail!("pushed, but the server hook was killed by a signal"),
+            };
+        }
+        if v.data.is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        }
+    }
 }
 
 fn add_key(repo: &Repo, ro: bool, name: Option<&str>) -> Result<String> {
